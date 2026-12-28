@@ -12,6 +12,9 @@ pub struct UpdatedFile {
     pub old_revision: u64,
     pub new_revision: u64,
     pub target: String,
+    /// 更新前后基准文件的校验和，供本地 BASE 对比定位 pristine。
+    pub old_checksum: Option<String>,
+    pub new_checksum: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -30,6 +33,8 @@ pub(crate) struct Node {
     pub(crate) directory: bool,
     pub(crate) revision: u64,
     pub(crate) url: String,
+    /// 文件节点的内容校验和；目录没有该元素，保持为空。
+    pub(crate) checksum: String,
 }
 
 pub(crate) fn parse_nodes(xml: &str) -> Result<BTreeMap<String, Node>, SvnError> {
@@ -38,6 +43,7 @@ pub(crate) fn parse_nodes(xml: &str) -> Result<BTreeMap<String, Node>, SvnError>
     let mut path = String::new();
     let mut node = Node::default();
     let mut in_url = false;
+    let mut in_checksum = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) if e.name().as_ref() == b"entry" => {
@@ -60,13 +66,21 @@ pub(crate) fn parse_nodes(xml: &str) -> Result<BTreeMap<String, Node>, SvnError>
                 }
             }
             Ok(Event::Start(e)) if e.name().as_ref() == b"url" => in_url = true,
+            Ok(Event::Start(e)) if e.name().as_ref() == b"checksum" => in_checksum = true,
             Ok(Event::Text(e)) if in_url => {
                 node.url = e
                     .unescape()
                     .map_err(|e| SvnError::ParseError(e.to_string()))?
                     .into_owned();
             }
+            Ok(Event::Text(e)) if in_checksum => {
+                node.checksum = e
+                    .unescape()
+                    .map_err(|e| SvnError::ParseError(e.to_string()))?
+                    .into_owned();
+            }
             Ok(Event::End(e)) if e.name().as_ref() == b"url" => in_url = false,
+            Ok(Event::End(e)) if e.name().as_ref() == b"checksum" => in_checksum = false,
             Ok(Event::End(e)) if e.name().as_ref() == b"entry" => {
                 nodes.insert(path.clone(), std::mem::take(&mut node));
             }
@@ -198,6 +212,12 @@ pub(crate) fn updated_files(
                     .map(|node| node.revision)
                     .unwrap_or_else(|| parent_revision(after)),
                 target: format!("{}@{}", peg.url, peg.revision),
+                old_checksum: old
+                    .map(|node| node.checksum.clone())
+                    .filter(|checksum| !checksum.is_empty()),
+                new_checksum: new
+                    .map(|node| node.checksum.clone())
+                    .filter(|checksum| !checksum.is_empty()),
             },
         );
     }
@@ -250,6 +270,9 @@ pub(crate) async fn merge_conflicts(
                 old_revision: node.revision,
                 new_revision: node.revision,
                 target: format!("{}@{}", node.url, node.revision),
+                // 遗留冲突两边是同一份 BASE，不参与本地基准对比。
+                old_checksum: None,
+                new_checksum: None,
             },
         );
     }
@@ -260,8 +283,28 @@ pub async fn update_with_result(
     path: &str,
     revision: Option<u64>,
 ) -> Result<UpdateResult, SvnError> {
+    update_with_result_inner(path, revision, None).await
+}
+
+/// 与 `update_with_result` 相同，但逐行回调更新输出，供通知日志实时展示。
+pub async fn update_with_result_with_log(
+    path: &str,
+    revision: Option<u64>,
+    on_line: super::task_log::LineSink,
+) -> Result<UpdateResult, SvnError> {
+    update_with_result_inner(path, revision, Some(on_line)).await
+}
+
+async fn update_with_result_inner(
+    path: &str,
+    revision: Option<u64>,
+    on_line: Option<super::task_log::LineSink>,
+) -> Result<UpdateResult, SvnError> {
     let before = snapshot(path).await?;
-    let output = super::operations::update(path, revision).await?;
+    let output = match on_line {
+        Some(sink) => super::operations::update_with_log(path, revision, sink).await?,
+        None => super::operations::update(path, revision).await?,
+    };
     // A metadata failure after a successful mutation must not report the update as failed.
     let (mut files, mut warning) = match snapshot_changed(path, &output).await {
         Ok(after) => (

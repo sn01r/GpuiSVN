@@ -91,19 +91,32 @@ pub fn render(
                 .child(incoming_column(this, cx, p)),
         );
 
-    v_flex()
-        .size_full()
-        .child(toolbar)
-        .child(
-            div().flex_1().min_h(px(0.)).child(
-                h_resizable("update-split").child(left).child(
-                    resizable_panel()
-                        .size_range(px(360.)..Pixels::MAX)
-                        .child(right_column(this, window, cx, p)),
-                ),
+    // 运行过更新后显示通知日志条；取消或失败后条目仍保留。
+    let show_log = this
+        .task_log
+        .as_ref()
+        .is_some_and(|log| log.kind == crate::app::TaskKind::Update);
+    let mut root = v_flex().size_full().child(toolbar);
+    if show_log {
+        root = root.child(
+            div()
+                .h(px(168.))
+                .flex_none()
+                .border_b_1()
+                .border_color(p.outline_variant)
+                .child(super::task_log::render(this, cx, p)),
+        );
+    }
+    root.child(
+        div().flex_1().min_h(px(0.)).child(
+            h_resizable("update-split").child(left).child(
+                resizable_panel()
+                    .size_range(px(360.)..Pixels::MAX)
+                    .child(right_column(this, window, cx, p)),
             ),
-        )
-        .into_any_element()
+        ),
+    )
+    .into_any_element()
 }
 
 /// 左栏：待更新版本列表，点选后右栏上方列出该版本的变更路径。

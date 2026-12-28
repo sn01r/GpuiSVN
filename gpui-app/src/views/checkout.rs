@@ -202,15 +202,31 @@ pub fn render(
         form = form.child(locked);
     }
 
-    let hint = ui::empty_panel(
-        IconName::FolderClosed,
-        lang.pick("检出后自动打开", "Opens automatically"),
-        lang.pick(
-            "检出完成后，GpuiSVN 会切换到新的工作副本。",
-            "GpuiSVN switches to the new working copy when checkout finishes.",
-        ),
-        p,
-    );
+    // 有过检出任务时右栏显示通知日志（取消或失败后仍保留条目），否则显示提示。
+    let show_log = this
+        .task_log
+        .as_ref()
+        .is_some_and(|log| log.kind == crate::app::TaskKind::Checkout);
+    let hint: AnyElement = if show_log {
+        div()
+            .size_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.outline_variant)
+            .overflow_hidden()
+            .child(super::task_log::render(this, cx, p))
+            .into_any_element()
+    } else {
+        ui::empty_panel(
+            IconName::FolderClosed,
+            lang.pick("检出后自动打开", "Opens automatically"),
+            lang.pick(
+                "检出完成后，GpuiSVN 会切换到新的工作副本。",
+                "GpuiSVN switches to the new working copy when checkout finishes.",
+            ),
+            p,
+        )
+    };
 
     h_flex()
         .size_full()
@@ -218,7 +234,7 @@ pub fn render(
         .p_4()
         .items_start()
         .child(form)
-        .child(div().flex_1().h(px(360.)).child(hint))
+        .child(div().flex_1().h(px(420.)).child(hint))
         .into_any_element()
 }
 

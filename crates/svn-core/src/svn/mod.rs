@@ -11,6 +11,7 @@ mod executor;
 mod file_filter;
 mod incoming;
 pub mod keychain;
+mod local_diff;
 mod operations;
 mod parser;
 pub(crate) use parser::{parse_info_xml, parse_log_xml};
@@ -21,10 +22,14 @@ mod ssl_compat;
 mod status_cache;
 mod status_snapshot;
 mod status_usn;
+mod task_log;
 mod unversioned;
 mod update_result;
 mod working_copy;
-pub use update_result::{update_with_result, UpdateResult, UpdatedFile};
+pub use task_log::{parse_action_line, ActionCounts, LineSink, LogAction};
+pub use update_result::{
+    update_with_result, update_with_result_with_log, UpdateResult, UpdatedFile,
+};
 pub use working_copy::{move_target, relocate, revert_preview, revert_reviewed};
 
 pub use executor::{
@@ -34,7 +39,7 @@ pub use executor::{
 pub use file_filter::FileFilter;
 pub use incoming::{incoming_logs, incoming_state, IncomingState};
 pub use operations::*;
-pub use preview::{decode_image_data, file_preview, FilePreviewResult};
+pub use preview::{decode_image_data, file_preview, updated_file_preview, FilePreviewResult};
 pub use properties::{
     cancel_add, property_details, restore_file_revision, set_property, workspace_children,
     workspace_search, PropertyDetails, WorkspaceChild,

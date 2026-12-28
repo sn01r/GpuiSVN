@@ -122,7 +122,7 @@ impl From<std::io::Error> for SvnError {
 }
 
 /// How an SVN invocation captures stdout.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum CaptureMode {
     /// Keep the whole output in memory. Used by XML and short commands.
     Buffered,
@@ -138,6 +138,9 @@ pub(crate) enum CaptureMode {
     /// size limit. Used by the diff pane so a huge diff never enters memory
     /// whole and never blocks the UI thread while it is indexed.
     Stream(StreamPolicy),
+    /// 逐行回调 stdout（检出 / 更新通知日志用），同时保留完整输出作为返回值；
+    /// 不设固定超时，只由中止子进程结束。
+    Follow(super::task_log::LineSink),
 }
 
 /// Early-stop policy for [`CaptureMode::Stream`].
@@ -217,6 +220,17 @@ pub(crate) async fn execute_svn_unbounded(
             .await?
             .text,
     )
+}
+
+/// 逐行回调 stdout，并在命令结束后返回完整输出；供检出 / 更新通知日志使用。
+pub(crate) async fn execute_svn_follow(
+    args: &[&str],
+    path: Option<&str>,
+    sink: super::task_log::LineSink,
+) -> Result<String, SvnError> {
+    Ok(execute_svn_capture(args, path, CaptureMode::Follow(sink))
+        .await?
+        .text)
 }
 
 /// 原样返回 stdout 字节，不经字符集解码。仅供 SVN→Git 迁移读取文件内容使用，
@@ -650,6 +664,9 @@ async fn execute_svn_with_credentials_mode(
         CaptureMode::Stream(policy) => {
             collect_command_output_streamed(&mut cmd, SVN_STREAM_TIMEOUT, password, policy).await
         }
+        CaptureMode::Follow(sink) => Ok(Capture::buffered(
+            collect_command_output_followed(&mut cmd, password, sink).await?,
+        )),
     }
 }
 
@@ -752,6 +769,69 @@ async fn collect_command_output_with_password(
         };
         Err(SvnError::CommandFailed(message))
     }
+}
+
+/// 逐行读取 stdout：每解出一行就同步调用 `sink`，同时把文本累积为完整输出。
+/// 不设固定超时；调用链被中止时 `kill_on_drop` 会结束子进程。
+async fn collect_command_output_followed(
+    cmd: &mut Command,
+    password: Option<&str>,
+    sink: super::task_log::LineSink,
+) -> Result<String, SvnError> {
+    use crate::text_encoding::{FeedResult, LineAction, StreamDecoder};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if password.is_none() {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(password) = password {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(password.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+        }
+    }
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    // stderr 单独收尾，避免 stdout 流量大时 stderr 管道写满卡住 SVN。
+    let stderr_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes).await;
+        bytes
+    });
+    let mut decoder = StreamDecoder::new();
+    let mut on_line = |line: &str| {
+        sink(line.trim_end_matches(['\r', '\n']).to_string());
+        LineAction::Continue
+    };
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let read = stdout.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        // 不限总长度：检出 / 更新每个路径一行，完整输出同时作为调用结果使用。
+        if decoder.feed(&buffer[..read], usize::MAX, &mut on_line) == FeedResult::TooLarge {
+            break;
+        }
+    }
+    let _ = decoder.finish(usize::MAX, &mut on_line);
+    let status = child.wait().await?;
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let (text, _) = decoder.into_parts();
+    if status.success() {
+        return Ok(text);
+    }
+    let stderr_text = crate::text_encoding::decode_output(&stderr_bytes);
+    let message = if text.trim_start().starts_with("<?xml") && !stderr_text.trim().is_empty() {
+        stderr_text.trim().to_string()
+    } else {
+        format!("{}\n{}", text.trim(), stderr_text.trim())
+            .trim()
+            .to_string()
+    };
+    Err(SvnError::CommandFailed(message))
 }
 
 /// Collects stdout one chunk at a time, decoding complete lines and enforcing
@@ -1373,6 +1453,41 @@ done
             Err(SvnError::SvnNotFound) => {}
             Err(err) => panic!("unexpected svn executor error: {err}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn followed_output_streams_lines_incrementally() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'A    a.txt\\n'; sleep 0.05; printf 'Checked out revision 1.\\n'",
+        ]);
+        // 用 Arc<Mutex<Vec>> 记录回调，验证两行都被送达且保持顺序。
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_lines = std::sync::Arc::clone(&lines);
+        let sink: super::super::task_log::LineSink =
+            std::sync::Arc::new(move |line| sink_lines.lock().unwrap().push(line));
+        let output = runtime
+            .block_on(super::collect_command_output_followed(
+                &mut command,
+                None,
+                sink,
+            ))
+            .unwrap();
+        assert_eq!(output, "A    a.txt\nChecked out revision 1.\n");
+        let recorded = lines.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "A    a.txt".to_string(),
+                "Checked out revision 1.".to_string()
+            ]
+        );
     }
 
     #[cfg(unix)]

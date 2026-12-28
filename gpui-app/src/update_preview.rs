@@ -7,8 +7,56 @@ use gpui_kit::component::diff::DiffMode;
 use gpui_kit::*;
 use std::sync::Arc;
 
-use crate::app::{AppView, UpdateDiffRequest, UpdateFilesTab};
+use crate::app::{updated_diff_request, AppView, UpdateDiffRequest, UpdateFilesTab};
+use crate::preview_cache::DiffCacheKey;
 use crate::svn_bridge;
+
+/// 更新页差异缓存的容量：足够覆盖一次更新的常见改动清单，又不至于长期占内存。
+pub const DIFF_CACHE_CAPACITY: usize = 16;
+
+/// 按请求类型选择差异来源：更新结果文件带齐前后基准校验和时走本地 BASE
+/// 对比（不混入未提交修改），其余情况走 `file_preview`。
+pub(crate) async fn preview_for_request(
+    workspace: &str,
+    request: &UpdateDiffRequest,
+) -> Result<svn_core::svn::FilePreviewResult, String> {
+    if let (Some(old_rev), Some(new_rev), Some(old_checksum), Some(new_checksum)) = (
+        request.old_rev,
+        request.new_rev,
+        request.old_checksum.as_deref(),
+        request.new_checksum.as_deref(),
+    ) {
+        return svn_core::svn::updated_file_preview(
+            workspace,
+            &request.path,
+            &request.target,
+            Some(old_checksum),
+            Some(new_checksum),
+            old_rev,
+            new_rev,
+        )
+        .await
+        .map_err(|e| e.to_string());
+    }
+    // 走 file_preview：目录/图片/二进制先分类，文本才真的算 diff。
+    svn_core::svn::file_preview(workspace, &request.target, request.old_rev, request.new_rev)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 更新结果里第一个适合预取的文件：跳过目录、遗留冲突条目与没有修订区间的项。
+fn first_prefetch_request(update: &svn_core::svn::UpdateResult) -> Option<UpdateDiffRequest> {
+    update.files.iter().find_map(|file| {
+        if file.directory || file.path.is_empty() {
+            return None;
+        }
+        // 遗留冲突条目新旧修订相同，diff 无意义，点开走冲突编辑器。
+        if file.action == "C" && file.old_revision == file.new_revision {
+            return None;
+        }
+        updated_diff_request(file)
+    })
+}
 
 /// 把 `data:{mime};base64,` 预览串解成 GPUI 图片资源。
 fn decode_preview_image(data: Option<&str>) -> Option<Arc<Image>> {
@@ -108,18 +156,18 @@ impl AppView {
             self.update_diff_request = None;
             return;
         };
+        let key = DiffCacheKey::new(&workspace, &request.path, request.old_rev, request.new_rev);
+        // 近期看过的同一修订对直接复用，不再启动新的差异计算。
+        if let Some(preview) = self.update_diff_cache.get(&key) {
+            self.update_diff_task = None;
+            self.update_diff_loading = false;
+            self.finish_update_diff(preview, cx);
+            cx.notify();
+            return;
+        }
         let expected = request.clone();
-        let handle = svn_bridge::spawn(async move {
-            // 走 file_preview：目录/图片/二进制先分类，文本才真的算 diff。
-            svn_core::svn::file_preview(
-                &workspace,
-                &request.target,
-                request.old_rev,
-                request.new_rev,
-            )
-            .await
-            .map_err(|e| e.to_string())
-        });
+        let handle =
+            svn_bridge::spawn(async move { preview_for_request(&workspace, &request).await });
         self.update_diff_task = Some(handle.abort_handle());
         cx.spawn(async move |this, cx| {
             let result = handle.await;
@@ -134,20 +182,63 @@ impl AppView {
                 this.update_diff_loading = false;
                 match result {
                     Ok(Ok(preview)) => {
-                        this.update_diff_binary = preview.preview_kind == "binary";
-                        this.update_diff_image =
-                            decode_preview_image(preview.image_data.as_deref());
-                        this.update_diff = Some(preview.result);
+                        this.update_diff_cache.insert(key, preview.clone());
+                        this.finish_update_diff(preview, cx);
                     }
                     Ok(Err(error)) => this.update_diff_error = Some(error),
                     // 被取消：状态已由取消方清理。
                     Err(_cancelled) => {}
                 }
-                // 图片和二进制没有文本差异可解析，Diff 组件视图保持空。
-                if !this.update_diff_binary && this.update_diff_image.is_none() {
-                    this.sync_update_diff(cx);
-                }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 把一份已就绪的预览落到更新页状态上。
+    fn finish_update_diff(
+        &mut self,
+        preview: svn_core::svn::FilePreviewResult,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_diff_binary = preview.preview_kind == "binary";
+        self.update_diff_image = decode_preview_image(preview.image_data.as_deref());
+        self.update_diff = Some(preview.result);
+        // 图片和二进制没有文本差异可解析，Diff 组件视图保持空。
+        if !self.update_diff_binary && self.update_diff_image.is_none() {
+            self.sync_update_diff(cx);
+        }
+    }
+
+    /// 更新完成后在后台预取首个可对比文件的差异，用户点开时可直接命中缓存。
+    pub fn prefetch_update_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.current_path.clone() else {
+            return;
+        };
+        let Some(request) = self.update_result.as_ref().and_then(first_prefetch_request) else {
+            return;
+        };
+        let key = DiffCacheKey::new(&workspace, &request.path, request.old_rev, request.new_rev);
+        if self.update_diff_cache.contains(&key) || self.update_diff_prefetch.as_ref() == Some(&key)
+        {
+            return;
+        }
+        self.update_diff_prefetch = Some(key.clone());
+        let handle = {
+            let workspace = workspace.clone();
+            let request = request.clone();
+            svn_bridge::spawn(async move { preview_for_request(&workspace, &request).await })
+        };
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |this, _cx| {
+                if this.update_diff_prefetch.as_ref() == Some(&key) {
+                    this.update_diff_prefetch = None;
+                }
+                // 工作区已切换时缓存键仍带原路径，不会串到别的工作副本。
+                if let Ok(Ok(preview)) = result {
+                    this.update_diff_cache.insert(key, preview);
+                }
             });
         })
         .detach();
@@ -232,5 +323,61 @@ impl AppView {
             let _ = this.update(cx, |this, cx| this.report_external_diff(result, cx));
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_prefetch_request;
+    use svn_core::svn::{UpdateResult, UpdatedFile};
+
+    fn updated_file(
+        path: &str,
+        action: &str,
+        old_revision: u64,
+        new_revision: u64,
+        directory: bool,
+    ) -> UpdatedFile {
+        UpdatedFile {
+            directory,
+            path: path.into(),
+            action: action.into(),
+            old_revision,
+            new_revision,
+            target: format!("file:///repo/{path}@{new_revision}"),
+            old_checksum: (!directory).then(|| "a".repeat(40)),
+            new_checksum: (!directory).then(|| "b".repeat(40)),
+        }
+    }
+
+    fn update_result(files: Vec<UpdatedFile>) -> UpdateResult {
+        UpdateResult {
+            success: true,
+            output: String::new(),
+            error: None,
+            files,
+            warning: None,
+            has_conflicts: false,
+        }
+    }
+
+    #[test]
+    fn prefetch_picks_first_diffable_result_file() {
+        let update = update_result(vec![
+            updated_file("src", "M", 1, 2, true),
+            updated_file("both.txt", "C", 2, 2, false),
+            updated_file("a.txt", "M", 1, 2, false),
+            updated_file("b.txt", "M", 2, 3, false),
+        ]);
+        let request = first_prefetch_request(&update).unwrap();
+        assert_eq!(request.path, "a.txt");
+        assert_eq!(
+            request.old_checksum.as_deref(),
+            Some("a".repeat(40).as_str())
+        );
+        // 快照失败（新修订为 0）的文件没有可比对的区间，不能预取。
+        let unknown = update_result(vec![updated_file("z.txt", "M", 0, 0, false)]);
+        assert!(first_prefetch_request(&unknown).is_none());
+        assert!(first_prefetch_request(&update_result(Vec::new())).is_none());
     }
 }
