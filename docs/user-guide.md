@@ -90,8 +90,8 @@ Open Update to compare the working copy with the repository.
 
 - **Check** runs a remote status query and lists incoming revisions, requesting up to 200 entries.
 - Selecting an incoming file previews that change first, including an image preview of the incoming revision.
-- **Update now** runs the update. The Update result lists the changed files, and the workspace refreshes.
-- If conflicts appear, resolve them before committing.
+- **Update now** runs the update. The Update result lists the changed files and every working-copy conflict (text, property or tree — visible even when the path matches an ignore rule), and the workspace refreshes.
+- Selecting a leftover conflict entry (equal old and new revisions) opens the workspace conflict editor; resolve conflicts before committing.
 
 A failed check leaves update availability unknown; retry before assuming the working copy is current.
 

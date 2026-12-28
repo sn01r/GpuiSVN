@@ -17,6 +17,8 @@ pub struct Config {
     pub workspace_group: HashMap<String, String>,
     pub theme: String,
     pub language: String,
+    /// 差异页的默认视图：`unified`（行内）或 `split`（并排）；各页仍可临时切换。
+    pub default_diff_view: String,
     pub svn_executable: String,
     pub filter_rules: String,
     pub sidebar_width: f32,
@@ -65,6 +67,7 @@ impl Default for Config {
             workspace_group: HashMap::new(),
             theme: "auto".into(),
             language: "zh-CN".into(),
+            default_diff_view: "unified".into(),
             svn_executable: String::new(),
             filter_rules: String::new(),
             sidebar_width: 248.0,
@@ -313,5 +316,13 @@ mod tests {
         cfg.forget_workspace("/srv/wc/a");
         assert_eq!(cfg.group_of("/srv/wc/a"), "");
         assert_eq!(cfg.display_name("/srv/wc/a"), "a");
+    }
+
+    #[test]
+    fn default_diff_view_defaults_to_unified_and_round_trips() {
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.default_diff_view, "unified");
+        let configured: Config = serde_json::from_str(r#"{"default_diff_view":"split"}"#).unwrap();
+        assert_eq!(configured.default_diff_view, "split");
     }
 }

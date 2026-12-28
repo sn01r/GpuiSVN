@@ -128,6 +128,9 @@ pub(crate) enum CaptureMode {
     Buffered,
     /// 同 Buffered，但使用导出级超时，供整棵目录树的导出使用。
     BufferedLong,
+    /// 同 Buffered，但不设固定时限：检出大仓库经慢链路可能超过任意固定阈值，
+    /// 只由用户取消（中止子进程）终止。
+    BufferedUnbounded,
     /// 原样返回 stdout 字节，跳过字符集探测。SVN→Git 迁移读取文件内容必须走这一路，
     /// 否则 `decode_output` 会把含 NUL 或非法 UTF-8 的二进制写坏。
     BufferedRaw,
@@ -202,6 +205,18 @@ pub(crate) async fn execute_svn_long(
     Ok(execute_svn_capture(args, path, CaptureMode::BufferedLong)
         .await?
         .text)
+}
+
+/// 与 `execute_svn` 相同，但不设固定超时；供检出使用，避免大仓库被两分钟上限杀掉。
+pub(crate) async fn execute_svn_unbounded(
+    args: &[&str],
+    path: Option<&str>,
+) -> Result<String, SvnError> {
+    Ok(
+        execute_svn_capture(args, path, CaptureMode::BufferedUnbounded)
+            .await?
+            .text,
+    )
 }
 
 /// 原样返回 stdout 字节，不经字符集解码。仅供 SVN→Git 迁移读取文件内容使用，
@@ -619,10 +634,14 @@ async fn execute_svn_with_credentials_mode(
     let password = credentials.as_ref().map(|value| value.password.as_str());
     match mode {
         CaptureMode::Buffered => Ok(Capture::buffered(
-            collect_command_output_with_password(&mut cmd, SVN_TIMEOUT, password).await?,
+            collect_command_output_with_password(&mut cmd, Some(SVN_TIMEOUT), password).await?,
         )),
         CaptureMode::BufferedLong => Ok(Capture::buffered(
-            collect_command_output_with_password(&mut cmd, SVN_EXPORT_TIMEOUT, password).await?,
+            collect_command_output_with_password(&mut cmd, Some(SVN_EXPORT_TIMEOUT), password)
+                .await?,
+        )),
+        CaptureMode::BufferedUnbounded => Ok(Capture::buffered(
+            collect_command_output_with_password(&mut cmd, None, password).await?,
         )),
         // 原始字节走导出级超时：单个文件经慢速网络 cat 也可能超过 120 秒。
         CaptureMode::BufferedRaw => Ok(Capture::raw_bytes(
@@ -636,7 +655,7 @@ async fn execute_svn_with_credentials_mode(
 
 #[cfg(test)]
 async fn collect_command_output(cmd: &mut Command, deadline: Duration) -> Result<String, SvnError> {
-    collect_command_output_with_password(cmd, deadline, None).await
+    collect_command_output_with_password(cmd, Some(deadline), None).await
 }
 
 /// 与 `collect_command_output_with_password` 相同，但原样返回 stdout 字节。
@@ -688,14 +707,14 @@ async fn collect_command_output_raw(
 
 async fn collect_command_output_with_password(
     cmd: &mut Command,
-    deadline: Duration,
+    deadline: Option<Duration>,
     password: Option<&str>,
 ) -> Result<String, SvnError> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if password.is_none() {
         cmd.stdin(Stdio::null());
     }
-    let output = timeout(deadline, async {
+    let run = async {
         use tokio::io::AsyncWriteExt;
         let mut child = cmd.spawn()?;
         if let Some(password) = password {
@@ -705,9 +724,13 @@ async fn collect_command_output_with_password(
             }
         }
         child.wait_with_output().await
-    })
-    .await
-    .map_err(|_| SvnError::Timeout)?
+    };
+    let output = match deadline {
+        Some(deadline) => timeout(deadline, run)
+            .await
+            .map_err(|_| SvnError::Timeout)?,
+        None => run.await,
+    }
     .map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             SvnError::SvnNotFound
@@ -998,7 +1021,7 @@ done
                 assert_eq!(
                     super::collect_command_output_with_password(
                         &mut cmd,
-                        std::time::Duration::from_secs(5),
+                        Some(std::time::Duration::from_secs(5)),
                         Some("test secret")
                     )
                     .await
@@ -1350,6 +1373,26 @@ done
             Err(SvnError::SvnNotFound) => {}
             Err(err) => panic!("unexpected svn executor error: {err}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unbounded_capture_has_no_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 0.05; printf ok"]);
+        command.kill_on_drop(true);
+        let output = runtime
+            .block_on(super::collect_command_output_with_password(
+                &mut command,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(output, "ok");
     }
 
     #[cfg(unix)]

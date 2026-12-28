@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::executor::{execute_svn, execute_svn_long, execute_svn_stream, StreamPolicy, SvnError};
+use super::executor::{
+    execute_svn, execute_svn_long, execute_svn_stream, execute_svn_unbounded, StreamPolicy,
+    SvnError,
+};
 use super::parser::{
     parse_blame_text, parse_info_xml, parse_list_xml, parse_log_xml, parse_status_xml,
 };
@@ -137,7 +140,16 @@ pub async fn checkout(url: &str, path: &str, revision: Option<u64>) -> Result<St
     }
 
     let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    execute_svn(&args_refs, None).await
+    // 检出没有固定时限：大仓库或慢链路可能远超两分钟，只由用户中止。
+    execute_svn_unbounded(&args_refs, None).await
+}
+
+/// 判断错误文本是否属于工作副本锁定（E155004 等），检出失败时可引导先清理再重试。
+pub fn is_working_copy_locked_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    message.contains("E155004")
+        || (lower.contains("working copy") && lower.contains("locked"))
+        || lower.contains("svn cleanup")
 }
 
 pub async fn update(path: &str, revision: Option<u64>) -> Result<String, SvnError> {
@@ -760,7 +772,9 @@ fn populate_status_directories(workspace: &str, entries: &mut [SvnStatus]) {
 }
 
 pub async fn status(path: &str) -> Result<Vec<SvnStatus>, SvnError> {
-    let output = execute_svn(&["status", "--xml"], Some(path)).await?;
+    // `--no-ignore` 让命中忽略规则的冲突文件（尤其树冲突）仍出现在 XML 里，
+    // 纯 ignored 条目在下方过滤中剔除。
+    let output = execute_svn(&["status", "--xml", "--no-ignore"], Some(path)).await?;
     let mut entries = parse_status_xml(&output)?;
     // Default status collapses deleted directories. Expand only affected
     // targets, avoiding a second verbose traversal of the whole workspace.
@@ -781,7 +795,7 @@ pub async fn status(path: &str) -> Result<Vec<SvnStatus>, SvnError> {
     }
     let mut changed = std::collections::BTreeMap::new();
     for entry in entries {
-        if !matches!(entry.status_code.as_str(), "normal" | "none")
+        if !matches!(entry.status_code.as_str(), "normal" | "none" | "ignored")
             || matches!(entry.prop_status.as_str(), "modified" | "conflicted")
         {
             changed.insert(entry.path.clone(), entry);
@@ -802,7 +816,7 @@ pub(super) async fn status_for_paths(
     // Batch the identified paths; oversized platform argv limits fall back
     // to a complete scan in the caller.
     for group in paths.chunks(64) {
-        let mut args: Vec<String> = ["status", "--xml", "--depth", "empty", "--"]
+        let mut args: Vec<String> = ["status", "--xml", "--depth", "empty", "--no-ignore", "--"]
             .iter()
             .map(|arg| arg.to_string())
             .collect();
@@ -1765,14 +1779,28 @@ pub async fn switch_cmd(path: &str, url: &str) -> Result<String, SvnError> {
 mod tests {
     use super::{
         append_targets, append_unique_log_matches, build_deleted_file_diff, build_diff_args,
-        build_log_args, build_unversioned_file_diff, commit, join_under, log_entry_matches,
-        log_entry_matches_dates, normalize_svn_path, normalize_svn_target,
-        patch_output_has_conflicts, path_under_prefix, BINARY_TYPE_MARKER,
+        build_log_args, build_unversioned_file_diff, commit, is_working_copy_locked_error,
+        join_under, log_entry_matches, log_entry_matches_dates, normalize_svn_path,
+        normalize_svn_target, patch_output_has_conflicts, path_under_prefix, BINARY_TYPE_MARKER,
     };
     use crate::svn::executor::SvnError;
     use crate::{SvnLogEntry, SvnLogPath};
     use std::collections::HashSet;
     use std::path::Path;
+
+    #[test]
+    fn working_copy_lock_errors_are_recognized() {
+        assert!(is_working_copy_locked_error(
+            "svn: E155004: Working copy '/tmp/wc' locked.\nsvn: E155004: Run 'svn cleanup' to remove locks"
+        ));
+        assert!(is_working_copy_locked_error(
+            "svn: E155004: Working copy '/tmp/wc' locked."
+        ));
+        assert!(!is_working_copy_locked_error(
+            "svn: E160013: File not found: revision 1, path '/trunk'"
+        ));
+        assert!(!is_working_copy_locked_error("authentication failed"));
+    }
 
     #[test]
     fn peg_revisions_are_not_escaped_as_literal_at_signs() {
