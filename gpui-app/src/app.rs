@@ -11,6 +11,7 @@ use gpui_kit::component::{
     ThemeMode,
 };
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -5618,7 +5619,12 @@ impl AppView {
         cx.notify();
     }
 
-    fn render_toolbar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let lang = self.lang();
         let open_editor_tooltip = self.editor_tooltip();
         let app_icon = if cx.theme().is_dark() {
@@ -5630,187 +5636,213 @@ impl AppView {
         for page in Page::toolbar_pages() {
             nav = nav.child(nav_item(page, page.title(lang), p, self.page == page, cx));
         }
-
-        // TitleBar 负责拖拽移窗、双击缩放与各平台的窗口按钮；它的样式覆盖只写颜色和
-        // 尺寸，左右内边距留给组件（macOS 要空出红绿灯，Windows 要把按钮排在末尾）。
-        component::TitleBar::new()
-            .h(TOOLBAR_HEIGHT)
-            .flex_none()
-            .bg(p.toolbar)
-            .border_b_1()
-            .border_color(p.outline_variant)
+        // Windows 不走 TitleBar：它把整个子元素容器标成 `WindowControlArea::Drag`，
+        // `WM_NCHITTEST` 因此把容器里的按钮也判成 `HTCAPTION`，鼠标松开被系统移动
+        // 循环吞掉，`on_click` 永远不触发。这里改为自绘顶栏，只在品牌区与空白处声明
+        // Drag，按钮留在拖拽热区之外；窗口按钮各自声明 Min/Max/Close 交给系统处理。
+        let is_windows = cfg!(target_os = "windows");
+        let content = h_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .items_center()
+            .gap_3()
+            .pr_3()
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_w_0()
+                    .id("toolbar-drag-brand")
+                    .when(is_windows, |this| {
+                        this.h_full().window_control_area(WindowControlArea::Drag)
+                    })
+                    .flex_none()
                     .items_center()
-                    .gap_3()
-                    .pr_3()
+                    .gap_2()
+                    .pl(px(BRAND_LEADING_GAP))
                     .child(
-                        h_flex()
-                            .flex_none()
+                        div()
+                            .size(px(28.))
+                            .flex()
                             .items_center()
-                            .gap_2()
-                            .pl(px(BRAND_LEADING_GAP))
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .overflow_hidden()
-                                    .child(img(app_icon).size(px(28.))),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("GpuiSVN"),
-                            ),
-                    )
-                    .child(nav)
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("toolbar-refresh")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .tooltip(lang.pick("刷新", "Refresh"))
-                            .disabled(self.loading || self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_current(cx))),
+                            .justify_center()
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .child(img(app_icon).size(px(28.))),
                     )
                     .child(
-                        Button::new("toolbar-open-finder")
-                            .ghost()
-                            .small()
-                            .icon(IconName::FolderClosed)
-                            .tooltip(lang.pick("在文件管理器中打开", "Open in File Manager"))
-                            .disabled(self.current_path.is_none())
-                            .on_click(cx.listener(|this, _, _, _| {
-                                if let Some(path) = this.current_path.clone() {
-                                    svn_bridge::open_in("path", &path);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("toolbar-open-vscode")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ExternalLink)
-                            .tooltip(SharedString::from(open_editor_tooltip))
-                            .disabled(self.current_path.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_from_toolbar(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("toolbar-terminal")
-                            .ghost()
-                            .small()
-                            .icon(IconName::SquareTerminal)
-                            .tooltip(lang.pick("在终端中打开", "Open in Terminal"))
-                            .disabled(self.current_path.is_none())
-                            .on_click(cx.listener(|this, _, _, _| {
-                                if let Some(path) = this.current_path.clone() {
-                                    svn_bridge::open_in("terminal", &path);
-                                }
-                            })),
-                    )
-                    .child(div().w(px(1.)).h(px(22.)).bg(p.outline_variant))
-                    .child(
-                        Button::new("toolbar-branch")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::GitBranch)
-                            .tooltip(lang.pick("创建分支/标签…", "Branch / Tag…"))
-                            .disabled(self.current_path.is_none() || self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_branch_dialog(BranchKind::Branch, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("toolbar-switch")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::Repeat)
-                            .tooltip(lang.pick("切换到分支…", "Switch to branch…"))
-                            .disabled(self.current_path.is_none() || self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_switch_dialog(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("toolbar-merge")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::GitMerge)
-                            .tooltip(lang.pick("合并…", "Merge…"))
-                            .disabled(self.current_path.is_none() || self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_merge_dialog(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("toolbar-cleanup")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::Wrench)
-                            .tooltip(
-                                lang.pick("清理锁定（cleanup）", "Cleanup locked working copy"),
-                            )
-                            .disabled(self.current_path.is_none() || self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.run_cleanup(cx))),
-                    )
-                    .child(div().w(px(1.)).h(px(22.)).bg(p.outline_variant))
-                    .child(
-                        Button::new("toolbar-migrate")
-                            .ghost()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::FolderGit)
-                            .tooltip(lang.pick("迁移到 Git…", "Migrate to Git…"))
-                            .disabled(self.current_path.is_none() || self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_migrate_wizard(None, window, cx)
-                            })),
-                    )
-                    .child(div().w(px(1.)).h(px(22.)).bg(p.outline_variant))
-                    .child(
-                        Button::new("toolbar-theme")
-                            .ghost()
-                            .small()
-                            .icon(if p.dark {
-                                IconName::Sun
-                            } else {
-                                IconName::Moon
-                            })
-                            .tooltip(lang.pick("切换主题", "Toggle theme"))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
-                    )
-                    .child(
-                        Button::new("toolbar-language")
-                            .ghost()
-                            .small()
-                            .label(if lang == Lang::ZhCn { "中" } else { "EN" })
-                            .tooltip(lang.pick("切换语言", "Switch language"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_language(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("toolbar-settings")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings)
-                            .selected(self.page == Page::Settings)
-                            .tooltip(lang.pick("设置", "Settings"))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_page(Page::Settings, cx)),
-                            ),
-                    )
-                    .into_any_element(),
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("GpuiSVN"),
+                    ),
             )
-            .into_any_element()
+            .child(nav)
+            .child(
+                div()
+                    .id("toolbar-drag-spacer")
+                    .when(is_windows, |this| {
+                        this.h_full().window_control_area(WindowControlArea::Drag)
+                    })
+                    .flex_1(),
+            )
+            .child(
+                Button::new("toolbar-refresh")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip(lang.pick("刷新", "Refresh"))
+                    .disabled(self.loading || self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_current(cx))),
+            )
+            .child(
+                Button::new("toolbar-open-finder")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FolderClosed)
+                    .tooltip(lang.pick("在文件管理器中打开", "Open in File Manager"))
+                    .disabled(self.current_path.is_none())
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if let Some(path) = this.current_path.clone() {
+                            svn_bridge::open_in("path", &path);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("toolbar-open-vscode")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ExternalLink)
+                    .tooltip(SharedString::from(open_editor_tooltip))
+                    .disabled(self.current_path.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_from_toolbar(cx);
+                    })),
+            )
+            .child(
+                Button::new("toolbar-terminal")
+                    .ghost()
+                    .small()
+                    .icon(IconName::SquareTerminal)
+                    .tooltip(lang.pick("在终端中打开", "Open in Terminal"))
+                    .disabled(self.current_path.is_none())
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if let Some(path) = this.current_path.clone() {
+                            svn_bridge::open_in("terminal", &path);
+                        }
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(22.)).bg(p.outline_variant))
+            .child(
+                Button::new("toolbar-branch")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::GitBranch)
+                    .tooltip(lang.pick("创建分支/标签…", "Branch / Tag…"))
+                    .disabled(self.current_path.is_none() || self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_branch_dialog(BranchKind::Branch, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("toolbar-switch")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::Repeat)
+                    .tooltip(lang.pick("切换到分支…", "Switch to branch…"))
+                    .disabled(self.current_path.is_none() || self.busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_switch_dialog(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("toolbar-merge")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::GitMerge)
+                    .tooltip(lang.pick("合并…", "Merge…"))
+                    .disabled(self.current_path.is_none() || self.busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_merge_dialog(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("toolbar-cleanup")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::Wrench)
+                    .tooltip(lang.pick("清理锁定（cleanup）", "Cleanup locked working copy"))
+                    .disabled(self.current_path.is_none() || self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_cleanup(cx))),
+            )
+            .child(div().w(px(1.)).h(px(22.)).bg(p.outline_variant))
+            .child(
+                Button::new("toolbar-migrate")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::FolderGit)
+                    .tooltip(lang.pick("迁移到 Git…", "Migrate to Git…"))
+                    .disabled(self.current_path.is_none() || self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_migrate_wizard(None, window, cx)
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(22.)).bg(p.outline_variant))
+            .child(
+                Button::new("toolbar-theme")
+                    .ghost()
+                    .small()
+                    .icon(if p.dark {
+                        IconName::Sun
+                    } else {
+                        IconName::Moon
+                    })
+                    .tooltip(lang.pick("切换主题", "Toggle theme"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+            )
+            .child(
+                Button::new("toolbar-language")
+                    .ghost()
+                    .small()
+                    .label(if lang == Lang::ZhCn { "中" } else { "EN" })
+                    .tooltip(lang.pick("切换语言", "Switch language"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_language(window, cx))),
+            )
+            .child(
+                Button::new("toolbar-settings")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings)
+                    .selected(self.page == Page::Settings)
+                    .tooltip(lang.pick("设置", "Settings"))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_page(Page::Settings, cx))),
+            )
+            .into_any_element();
+
+        if is_windows {
+            h_flex()
+                .h(TOOLBAR_HEIGHT)
+                .w_full()
+                .flex_none()
+                .items_center()
+                .pl(px(12.))
+                .bg(p.toolbar)
+                .border_b_1()
+                .border_color(p.outline_variant)
+                .text_color(cx.theme().foreground)
+                .child(content)
+                .child(windows_window_controls(window, cx))
+                .into_any_element()
+        } else {
+            // 其他平台仍用 TitleBar：它负责拖拽移窗、双击缩放与各平台的窗口按钮；
+            // 样式覆盖只写颜色和尺寸，左右内边距留给组件（macOS 要空出红绿灯）。
+            component::TitleBar::new()
+                .h(TOOLBAR_HEIGHT)
+                .flex_none()
+                .bg(p.toolbar)
+                .border_b_1()
+                .border_color(p.outline_variant)
+                .child(content)
+                .into_any_element()
+        }
     }
 
     fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -6235,10 +6267,85 @@ impl AppView {
     }
 }
 
+/// 顶栏右端的 Windows 窗口按钮：最小化、最大化/还原、关闭。
+///
+/// 这里不挂 GPUI 的点击监听，只声明 `WindowControlArea`，由 Windows 按非客户区
+/// 命中结果（`HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`）处理点击；即便按下仍在
+/// 系统移动循环里，松开也能正确落到系统按钮逻辑上。
+fn windows_window_controls(window: &Window, cx: &mut Context<AppView>) -> AnyElement {
+    let supported = window.window_controls();
+    let maximized = window.is_maximized();
+    let theme = cx.theme();
+    let secondary_fg = theme.secondary_foreground;
+    let secondary_hover = theme.secondary_hover;
+    let secondary_active = theme.secondary_active;
+    let danger_fg = theme.danger_foreground;
+    let danger = theme.danger;
+    let danger_active = theme.danger_active;
+
+    let mut controls = h_flex().flex_none().h_full();
+    if supported.minimize {
+        controls = controls.child(window_control_button(
+            "window-minimize",
+            WindowControlArea::Min,
+            IconName::WindowMinimize,
+            secondary_fg,
+            secondary_hover,
+            secondary_active,
+        ));
+    }
+    if supported.maximize {
+        controls = controls.child(window_control_button(
+            "window-maximize",
+            WindowControlArea::Max,
+            if maximized {
+                IconName::WindowRestore
+            } else {
+                IconName::WindowMaximize
+            },
+            secondary_fg,
+            secondary_hover,
+            secondary_active,
+        ));
+    }
+    controls
+        .child(window_control_button(
+            "window-close",
+            WindowControlArea::Close,
+            IconName::WindowClose,
+            danger_fg,
+            danger,
+            danger_active,
+        ))
+        .into_any_element()
+}
+
+fn window_control_button(
+    id: &'static str,
+    area: WindowControlArea,
+    icon: IconName,
+    hover_fg: Hsla,
+    hover_bg: Hsla,
+    active_bg: Hsla,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .w(px(34.))
+        .h_full()
+        .flex_shrink_0()
+        .justify_center()
+        .items_center()
+        .hover(|style| style.bg(hover_bg).text_color(hover_fg))
+        .active(|style| style.bg(active_bg).text_color(hover_fg))
+        .window_control_area(area)
+        .child(Icon::new(icon).small())
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx.theme().is_dark());
-        let toolbar = self.render_toolbar(&p, cx);
+        let toolbar = self.render_toolbar(&p, window, cx);
         let sidebar = self.render_sidebar(&p, cx);
         let header = self.render_header(&p, cx);
         let page = self.render_page(&p, window, cx);
