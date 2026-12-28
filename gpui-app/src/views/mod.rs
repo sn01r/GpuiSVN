@@ -21,6 +21,7 @@ pub mod workspace;
 use crate::app::AppView;
 use crate::ui::Palette;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
@@ -70,6 +71,7 @@ pub fn no_workspace(this: &mut AppView, cx: &mut Context<AppView>, p: &Palette) 
                         .primary()
                         .icon(IconName::FolderOpen)
                         .label(lang.pick("打开本地副本", "Open working copy"))
+                        .disabled(this.picker_open)
                         .on_click(cx.listener(|this, _, _, cx| this.pick_and_open(cx))),
                 )
                 .child(

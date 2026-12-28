@@ -90,6 +90,8 @@ pub struct AppView {
     pub statuses: Vec<svn_core::SvnStatus>,
     pub loading: bool,
     pub busy: bool,
+    /// 系统目录/文件选择框正在显示：期间禁用选择入口并在窗口上盖拦截层，避免重复弹框。
+    pub picker_open: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
 
@@ -374,6 +376,7 @@ impl AppView {
             statuses: Vec::new(),
             loading: false,
             busy: false,
+            picker_open: false,
             error: None,
             notice: None,
             filter: StatusFilter::All,
@@ -684,10 +687,20 @@ impl AppView {
     }
 
     pub fn pick_and_open(&mut self, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
+        self.picker_open = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            if let Some(folder) = svn_bridge::pick_folder().await {
-                let _ = this.update(cx, |this, cx| this.open_workspace(folder, cx));
-            }
+            let folder = svn_bridge::pick_folder().await;
+            let _ = this.update(cx, |this, cx| {
+                this.picker_open = false;
+                if let Some(folder) = folder {
+                    this.open_workspace(folder, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3160,13 +3173,21 @@ impl AppView {
     }
 
     pub fn pick_checkout_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
+        self.picker_open = true;
+        cx.notify();
         let entity = self.checkout_path.clone();
-        cx.spawn_in(window, async move |_this, cx| {
-            if let Some(folder) = svn_bridge::pick_folder().await {
-                let _ = cx.update(|window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = svn_bridge::pick_folder().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.picker_open = false;
+                if let Some(folder) = folder {
                     entity.update(cx, |state, cx| state.set_value(folder, window, cx));
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -5153,37 +5174,51 @@ impl AppView {
     }
 
     pub fn pick_migrate_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
         let (Some(source), Some(target)) = (
             self.migrate_wizard.as_ref().map(|w| w.source.clone()),
             self.migrate_wizard.as_ref().map(|w| w.target.clone()),
         ) else {
             return;
         };
-        cx.spawn_in(window, async move |_this, cx| {
-            let Some(folder) = svn_bridge::pick_folder().await else {
-                return;
-            };
-            let suggested = suggested_target(&folder);
-            let _ = cx.update(|window, cx| {
-                source.update(cx, |state, cx| state.set_value(folder, window, cx));
-                if target.read(cx).value().trim().is_empty() && !suggested.is_empty() {
-                    target.update(cx, |state, cx| state.set_value(suggested, window, cx));
+        self.picker_open = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = svn_bridge::pick_folder().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.picker_open = false;
+                if let Some(folder) = folder {
+                    let suggested = suggested_target(&folder);
+                    source.update(cx, |state, cx| state.set_value(folder.clone(), window, cx));
+                    if target.read(cx).value().trim().is_empty() && !suggested.is_empty() {
+                        target.update(cx, |state, cx| state.set_value(suggested, window, cx));
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
     }
 
     pub fn pick_migrate_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
         let Some(target) = self.migrate_wizard.as_ref().map(|w| w.target.clone()) else {
             return;
         };
-        cx.spawn_in(window, async move |_this, cx| {
-            let Some(folder) = svn_bridge::pick_folder().await else {
-                return;
-            };
-            let _ = cx.update(|window, cx| {
-                target.update(cx, |state, cx| state.set_value(folder, window, cx));
+        self.picker_open = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = svn_bridge::pick_folder().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.picker_open = false;
+                if let Some(folder) = folder {
+                    target.update(cx, |state, cx| state.set_value(folder, window, cx));
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -5423,14 +5458,22 @@ impl AppView {
 
     /// 文件选择框选中的文件直接追溯，工作副本内时自动转成相对路径。
     pub fn pick_blame_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_open {
+            return;
+        }
+        self.picker_open = true;
+        cx.notify();
         let default_dir = self.current_path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(picked) = svn_bridge::pick_file(default_dir).await {
-                let _ = this.update_in(cx, |this, window, cx| {
+            let picked = svn_bridge::pick_file(default_dir).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.picker_open = false;
+                if let Some(picked) = picked {
                     let file = store_relative_path(this.current_path.as_deref(), &picked);
                     this.open_blame(file, window, cx);
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -6026,7 +6069,7 @@ impl AppView {
                             .small()
                             .icon(IconName::Plus)
                             .label(lang.pick("添加本地副本", "Add local copy"))
-                            .disabled(self.busy)
+                            .disabled(self.busy || self.picker_open)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_and_open(cx))),
                     )
                     .child(
@@ -6406,6 +6449,19 @@ impl Render for AppView {
         // 分支选择器叠加在 Switch/Merge 对话框之上。
         if self.branch_picker.is_some() {
             root = root.child(views::branches::render_branch_picker(self, cx, &p));
+        }
+        // 系统选择框显示期间盖住整个窗口：Windows 的选择框不阻塞父窗口，
+        // 拦截点击可避免重复弹框或误触底层按钮。
+        if self.picker_open {
+            root = root.child(
+                div()
+                    .id("picker-blocking-overlay")
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full()
+                    .occlude(),
+            );
         }
         root
     }

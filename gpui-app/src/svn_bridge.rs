@@ -825,10 +825,10 @@ mod open_command_tests {
     }
 }
 
-/// Native macOS folder picker. Falls back to `None` when the user cancels.
+/// 弹出系统目录选择框；取消或平台不支持时返回 `None`。
 ///
-/// The blocking `osascript` call runs on the SVN runtime: GPUI's executor is
-/// not a Tokio runtime, so calling `spawn_blocking` from a GPUI task panics.
+/// 阻塞的选框调用跑在 SVN 运行时上：GPUI 的 executor 不是 Tokio runtime，
+/// 在 GPUI 任务里直接 `spawn_blocking` 会 panic。
 pub async fn pick_folder() -> Option<String> {
     let picked = run(async {
         tokio::task::spawn_blocking(pick_folder_blocking)
@@ -839,6 +839,7 @@ pub async fn pick_folder() -> Option<String> {
     picked.ok().flatten()
 }
 
+#[cfg(target_os = "macos")]
 fn pick_folder_blocking() -> Option<String> {
     let output = Command::new("osascript")
         .args(["-e", "POSIX path of (choose folder)"])
@@ -850,8 +851,58 @@ fn pick_folder_blocking() -> Option<String> {
     normalize_picked_path(&output.stdout)
 }
 
-/// Native macOS file picker. `default_dir` seeds the dialog so tracing a file
-/// starts inside the working copy. Falls back to `None` when the user cancels.
+/// Windows 用 PowerShell 调系统文件夹选择框；选中路径按 UTF-8 十六进制输出，
+/// 避免控制台代码页把中文等非 ASCII 路径弄乱。
+#[cfg(target_os = "windows")]
+fn pick_folder_blocking() -> Option<String> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.ShowNewFolderButton = $true
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($dialog.SelectedPath)
+    [Console]::Out.Write([System.BitConverter]::ToString($bytes).Replace('-', ''))
+}
+"#;
+    let output = run_powershell(script)?;
+    decode_hex_path(&output.stdout).and_then(normalize_picked_string)
+}
+
+#[cfg(target_os = "windows")]
+fn run_powershell(script: &str) -> Option<std::process::Output> {
+    // Windows PowerShell 5.1 在所有 Win10/11 上都有；没有时再试 PowerShell 7。
+    for program in ["powershell", "pwsh"] {
+        let mut command = Command::new(program);
+        command.args(["-NoProfile", "-STA", "-Command", script]);
+        no_console_window(&mut command);
+        if let Ok(output) = command.output() {
+            if output.status.success() {
+                return Some(output);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_folder_blocking() -> Option<String> {
+    for (program, args) in [
+        ("zenity", vec!["--file-selection", "--directory"]),
+        ("kdialog", vec!["--getexistingdirectory", "."]),
+    ] {
+        let Ok(output) = Command::new(program).args(&args).output() else {
+            continue;
+        };
+        if output.status.success() {
+            if let Some(path) = normalize_picked_path(&output.stdout) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// 弹出系统文件选择框，`default_dir` 用作起始目录；取消或平台不支持时返回 `None`。
 pub async fn pick_file(default_dir: Option<String>) -> Option<String> {
     let picked = run(async move {
         tokio::task::spawn_blocking(move || pick_file_blocking(default_dir))
@@ -862,6 +913,7 @@ pub async fn pick_file(default_dir: Option<String>) -> Option<String> {
     picked.ok().flatten()
 }
 
+#[cfg(target_os = "macos")]
 fn pick_file_blocking(default_dir: Option<String>) -> Option<String> {
     let script = match default_dir.filter(|dir| !dir.trim().is_empty()) {
         Some(dir) => format!(
@@ -880,18 +932,115 @@ fn pick_file_blocking(default_dir: Option<String>) -> Option<String> {
     normalize_picked_path(&output.stdout)
 }
 
+#[cfg(target_os = "windows")]
+fn pick_file_blocking(default_dir: Option<String>) -> Option<String> {
+    let mut script = String::from(
+        r#"Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Multiselect = $false
+"#,
+    );
+    if let Some(dir) = default_dir.filter(|dir| !dir.trim().is_empty()) {
+        // PowerShell 单引号字符串里单引号要写成两个。
+        script.push_str(&format!(
+            "$dialog.InitialDirectory = '{}'\n",
+            dir.replace('\'', "''")
+        ));
+    }
+    script.push_str(
+        r#"if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($dialog.FileName)
+    [Console]::Out.Write([System.BitConverter]::ToString($bytes).Replace('-', ''))
+}
+"#,
+    );
+    let output = run_powershell(&script)?;
+    decode_hex_path(&output.stdout).and_then(normalize_picked_string)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_file_blocking(_default_dir: Option<String>) -> Option<String> {
+    for (program, args) in [
+        ("zenity", vec!["--file-selection"]),
+        ("kdialog", vec!["--getopenfilename", "."]),
+    ] {
+        let Ok(output) = Command::new(program).args(&args).output() else {
+            continue;
+        };
+        if output.status.success() {
+            if let Some(path) = normalize_picked_path(&output.stdout) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn escape_applescript_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Windows PowerShell 以 UTF-8 十六进制输出的路径（如 `433A5C...`）还原为字符串。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn decode_hex_path(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    if text.is_empty() || text.len() % 2 != 0 {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        decoded.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn normalize_picked_path(bytes: &[u8]) -> Option<String> {
-    let mut path = String::from_utf8_lossy(bytes).trim().to_string();
-    while path.ends_with('/') && path.len() > 1 {
+    normalize_picked_string(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn normalize_picked_string(mut path: String) -> Option<String> {
+    path = path.trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    while path.len() > 1 && (path.ends_with('/') || path.ends_with('\\')) {
+        // 保留 Windows 盘符根目录（如 `C:\`）的尾部分隔符。
+        if path.len() == 3 && path.as_bytes()[1] == b':' {
+            break;
+        }
         path.pop();
     }
-    if path.is_empty() {
-        None
-    } else {
-        Some(path)
+    Some(path)
+}
+
+#[cfg(test)]
+mod picker_path_tests {
+    use super::{decode_hex_path, normalize_picked_path};
+
+    #[test]
+    fn decodes_utf8_hex_from_windows_powershell() {
+        let path = r"C:\工作副本\项目";
+        let hex: String = path.bytes().map(|byte| format!("{byte:02X}")).collect();
+        assert_eq!(decode_hex_path(hex.as_bytes()).as_deref(), Some(path));
+        assert_eq!(decode_hex_path(b""), None);
+        assert_eq!(decode_hex_path(b"ZZ"), None);
+        assert_eq!(decode_hex_path(b"ABC"), None);
+    }
+
+    #[test]
+    fn normalizes_trailing_separators_and_keeps_windows_drive_root() {
+        assert_eq!(
+            normalize_picked_path(b"/Users/me/repo/\n").as_deref(),
+            Some("/Users/me/repo")
+        );
+        assert_eq!(
+            normalize_picked_path(br"C:\work\").as_deref(),
+            Some(r"C:\work")
+        );
+        assert_eq!(normalize_picked_path(br"C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(normalize_picked_path(b"   \n"), None);
     }
 }

@@ -278,7 +278,13 @@ where
 }
 
 /// ① 来源与范围。
-fn scope_step(wizard: &migrate::Wizard, lang: Lang, p: &Palette, cx: &mut Context<AppView>) -> Div {
+fn scope_step(
+    wizard: &migrate::Wizard,
+    lang: Lang,
+    p: &Palette,
+    picker_open: bool,
+    cx: &mut Context<AppView>,
+) -> Div {
     let mut block = v_flex()
         .gap_2()
         .child(
@@ -296,6 +302,7 @@ fn scope_step(wizard: &migrate::Wizard, lang: Lang, p: &Palette, cx: &mut Contex
                         .small()
                         .icon(Asset::FolderOpen)
                         .label(lang.pick("选副本…", "Working copy…"))
+                        .disabled(picker_open)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.pick_migrate_source(window, cx)),
                         ),
@@ -306,6 +313,7 @@ fn scope_step(wizard: &migrate::Wizard, lang: Lang, p: &Palette, cx: &mut Contex
                         .small()
                         .icon(Asset::Folder)
                         .label(lang.pick("选目录…", "Target…"))
+                        .disabled(picker_open)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.pick_migrate_target(window, cx)),
                         ),
@@ -684,7 +692,7 @@ pub fn render(this: &mut AppView, cx: &mut Context<AppView>, p: &Palette) -> Any
     .child(step_rail(step, lang, p, cx));
 
     card = match step {
-        migrate::STEP_SOURCE => card.child(scope_step(&wizard, lang, p, cx)),
+        migrate::STEP_SOURCE => card.child(scope_step(&wizard, lang, p, this.picker_open, cx)),
         migrate::STEP_AUTHORS => card.child(authors_step(&wizard, lang, p, cx)),
         migrate::STEP_LAYOUT => card.child(layout_step(&wizard, lang, p)),
         migrate::STEP_REVIEW => card.child(review_step(this, &wizard, lang, p, cx)),
