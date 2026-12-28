@@ -41,6 +41,7 @@ pub fn render(
                 .ghost()
                 .small()
                 .label(lang.pick("浏览", "Browse"))
+                .disabled(this.picker_open)
                 .on_click(cx.listener(|this, _, window, cx| this.pick_blame_file(window, cx))),
         )
         .child(

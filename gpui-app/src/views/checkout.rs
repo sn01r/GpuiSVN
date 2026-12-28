@@ -69,7 +69,7 @@ pub fn render(
         Button::new("checkout-browse")
             .ghost()
             .label(lang.pick("选择目录…", "Choose folder…"))
-            .disabled(running)
+            .disabled(running || this.picker_open)
             .on_click(cx.listener(|this, _, window, cx| this.pick_checkout_folder(window, cx))),
     );
     if running {
