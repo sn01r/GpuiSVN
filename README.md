@@ -45,7 +45,7 @@ Sources: [Cornerstone features](https://cornerstone.assembla.com/) and its [Shel
 
 GpuiSVN shows one revision of an image at a time; it does not place two revisions side by side or report pixel differences. Side-by-side review moves to the configured external compare tool, which receives both revisions as raw bytes. Local stashes store patches and unversioned file content in the application; they do not interoperate with native SVN shelves or provide Cornerstone-style versioned checkpoints.
 
-Switch and Merge now have in-app dialogs; deleting branches or tags and visualizing `svn:mergeinfo` still require the command line or another client.
+Switch and Merge now have in-app dialogs; deleting branches or tags and visualizing `svn:mergeinfo` still require the command line or another client. macOS Finder and Windows Explorer shell integrations (context menus, status badges) are not provided.
 
 ## Installation
 
