@@ -12,16 +12,57 @@ DEBUG=false
 [ "${1:-}" = "--debug" ] && DEBUG=true
 
 BUNDLE_ID="${APP_BUNDLE_ID:-com.gpuisvn.desktop}"
-if $DEBUG; then
-  PROFILE=debug
-  cargo build --manifest-path gpui-app/Cargo.toml
-else
-  PROFILE=release
-  cargo build --release --manifest-path gpui-app/Cargo.toml
+
+# Optional cross-compilation target, for example aarch64-apple-darwin when
+# building the Apple Silicon DMG on an Intel runner. Empty builds for the
+# current Mac architecture.
+TARGET_TRIPLE="${MACOS_TARGET_TRIPLE:-}"
+TARGET_ARGS=""
+TARGET_DIR=""
+if [ -n "$TARGET_TRIPLE" ]; then
+  if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx "$TARGET_TRIPLE"; then
+    echo "Rust target $TARGET_TRIPLE is not installed; run: rustup target add $TARGET_TRIPLE" >&2
+    exit 1
+  fi
+  TARGET_ARGS="--target $TARGET_TRIPLE"
+  TARGET_DIR="$TARGET_TRIPLE/"
 fi
 
-BIN="gpui-app/target/$PROFILE/GpuiSVN"
+if $DEBUG; then
+  PROFILE=debug
+  cargo build $TARGET_ARGS --manifest-path gpui-app/Cargo.toml
+else
+  PROFILE=release
+  cargo build --release $TARGET_ARGS --manifest-path gpui-app/Cargo.toml
+fi
+
+BIN="gpui-app/target/${TARGET_DIR}${PROFILE}/GpuiSVN"
 [ -f "$BIN" ] || { echo "missing binary: $BIN" >&2; exit 1; }
+
+# The DMG name follows the built binary, not the host running the script.
+if [ -n "$TARGET_TRIPLE" ]; then
+  case "$TARGET_TRIPLE" in
+    aarch64-apple-darwin) ARCH=aarch64 ;;
+    x86_64-apple-darwin) ARCH=x64 ;;
+    *) echo "unsupported MACOS_TARGET_TRIPLE: $TARGET_TRIPLE" >&2; exit 1 ;;
+  esac
+else
+  case "$(uname -m)" in
+    arm64) ARCH=aarch64 ;;
+    *) ARCH=x64 ;;
+  esac
+fi
+
+# Fail fast if a host binary would be packaged under the wrong architecture name.
+EXPECTED_MACHO=arm64
+if [ "$ARCH" = x64 ]; then
+  EXPECTED_MACHO=x86_64
+fi
+BIN_ARCHS="$(lipo -archs "$BIN" 2>/dev/null || true)"
+case " $BIN_ARCHS " in
+  *" $EXPECTED_MACHO "*) ;;
+  *) echo "binary architecture is '$BIN_ARCHS', expected $EXPECTED_MACHO: $BIN" >&2; exit 1 ;;
+esac
 
 DIST="$ROOT/gpui-app/dist"
 APP="$DIST/GpuiSVN.app"
@@ -71,10 +112,6 @@ else
   echo "[gpui] unsigned build (set APPLE_SIGNING_IDENTITY to sign)"
 fi
 
-case "$(uname -m)" in
-  arm64) ARCH=aarch64 ;;
-  *) ARCH=x64 ;;
-esac
 DMG="$DIST/GpuiSVN_${VERSION}_${ARCH}.dmg"
 
 # Staging lives outside dist/ so the release glob dist/*.dmg never matches the

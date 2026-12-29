@@ -21,9 +21,11 @@
 ```bash
 bash scripts/package-gpui-macos.sh
 bash scripts/package-gpui-macos.sh --debug   # 使用 debug 配置的二进制
+# 交叉编译其他 macOS 架构（需要先执行 rustup target add aarch64-apple-darwin）
+MACOS_TARGET_TRIPLE=aarch64-apple-darwin bash scripts/package-gpui-macos.sh
 ```
 
-脚本按当前 Mac 架构构建，输出 `gpui-app/dist/GpuiSVN_<version>_<arch>.dmg` 以及解包后的 `gpui-app/dist/GpuiSVN.app`。应用包使用脚本生成的 `Info.plist` 和 `gpui-app/assets/icons/icon.icns`。
+脚本默认按当前 Mac 架构构建，输出 `gpui-app/dist/GpuiSVN_<version>_<arch>.dmg` 以及解包后的 `gpui-app/dist/GpuiSVN.app`。设置 `MACOS_TARGET_TRIPLE` 后改为交叉编译该 Rust 目标，并按目标架构命名 DMG；打包前会用 `lipo -archs` 校验二进制架构。应用包使用脚本生成的 `Info.plist` 和 `gpui-app/assets/icons/icon.icns`。
 
 存在 `scripts/macos/background.tiff` 时（可用 `DMG_BACKGROUND` 覆盖路径），脚本先在暂存目录里放入应用包、`Applications` 软链接，以及由 `scripts/macos/dmg-guide.html` 渲染出的 `Install Guide.html`（`{{APP_NAME}}` 和 `{{VOLUME}}` 会被替换成卷标名），生成可读写镜像后再通过 Finder AppleScript 美化：窗口尺寸对齐图片、背景图取自 `.background/background.tiff`，三个条目分别摆到图里预留的标签底板上。背景图缺失、`osascript` 不可用、`GpuiSVN` 挂载点已被其他卷占用，或美化步骤失败时，脚本打印告警并回退到原来的 `hdiutil create` 简单布局，打包不会中断。中间产物放在 `gpui-app/target/dmg-work/`，背景图会让 DMG 增大约 2.5 MB。
 
@@ -64,7 +66,7 @@ codesign -dv --verbose=4 gpui-app/dist/GpuiSVN.app
 
 ## GitHub 发布
 
-`.github/workflows/release.yml` 在对应的 macOS 运行器上调用 `scripts/package-gpui-macos.sh` 构建 Apple Silicon 与 Intel DMG。`package` 作业在 `runner.os == 'macOS'` 且配置了 `MACOS_SIGNING_P12` 时，会把证书导入一次性钥匙串并导出 `APPLE_SIGNING_IDENTITY`（取自仓库变量 `APPLE_SIGNING_IDENTITY`），随后由打包脚本完成签名；三项配置缺失时该步骤跳过，产物回到未签名状态。已发布的历史版本产物均未签名，在声明签名或公证之前需要先配置这些身份。
+`.github/workflows/release.yml` 在 `macos-15-intel` 运行器上调用 `scripts/package-gpui-macos.sh` 构建 Apple Silicon 与 Intel DMG：Intel 包为原生构建，Apple Silicon 包则通过 `MACOS_TARGET_TRIPLE=aarch64-apple-darwin` 交叉编译。GitHub 的 arm64 托管运行器常年容量紧张，任务可能一直排队直到被取消，因此 arm64 作业不再使用 `macos-15` 运行器。`package` 作业在 `runner.os == 'macOS'` 且配置了 `MACOS_SIGNING_P12` 时，会把证书导入一次性钥匙串并导出 `APPLE_SIGNING_IDENTITY`（取自仓库变量 `APPLE_SIGNING_IDENTITY`），随后由打包脚本完成签名；三项配置缺失时该步骤跳过，产物回到未签名状态。已发布的历史版本产物均未签名，在声明签名或公证之前需要先配置这些身份。
 
 GitHub 侧需要准备：
 

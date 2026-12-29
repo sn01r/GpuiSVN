@@ -20,9 +20,11 @@ Rust and the Xcode Command Line Tools are the only requirements. From the reposi
 ```bash
 bash scripts/package-gpui-macos.sh
 bash scripts/package-gpui-macos.sh --debug   # debug-profile binary
+# cross-compile another macOS architecture (needs: rustup target add aarch64-apple-darwin)
+MACOS_TARGET_TRIPLE=aarch64-apple-darwin bash scripts/package-gpui-macos.sh
 ```
 
-The script builds for the current Mac architecture and writes `gpui-app/dist/GpuiSVN_<version>_<arch>.dmg` together with the unpacked `gpui-app/dist/GpuiSVN.app`. The bundle is assembled from the generated `Info.plist` and `gpui-app/assets/icons/icon.icns`.
+The script builds for the current Mac architecture by default and writes `gpui-app/dist/GpuiSVN_<version>_<arch>.dmg` together with the unpacked `gpui-app/dist/GpuiSVN.app`. With `MACOS_TARGET_TRIPLE` set it cross-compiles that Rust target and names the DMG after the target architecture; `lipo -archs` verifies the binary architecture before packaging. The bundle is assembled from the generated `Info.plist` and `gpui-app/assets/icons/icon.icns`.
 
 When `scripts/macos/background.tiff` exists (override the path with `DMG_BACKGROUND`), the script assembles a staging folder with the app bundle, an `Applications` symlink and `Install Guide.html` rendered from `scripts/macos/dmg-guide.html` (`{{APP_NAME}}` and `{{VOLUME}}` are replaced with the volume name), builds a read-write image, then styles it through Finder AppleScript: the window is sized to the image, the background picture is set from `.background/background.tiff`, and the three items are positioned on the label plates baked into the artwork. If the image is missing, `osascript` is unavailable, another volume already claims the `GpuiSVN` mount point, or the styling step fails, the script prints a warning and falls back to the plain `hdiutil create` layout, so packaging never breaks. Intermediate files stay in `gpui-app/target/dmg-work/` and the background adds roughly 2.5 MB to the DMG.
 
@@ -63,7 +65,7 @@ Successful signature verification does not imply notarization or Gatekeeper trus
 
 ## GitHub releases
 
-`.github/workflows/release.yml` builds the Apple Silicon and Intel DMGs with `scripts/package-gpui-macos.sh` on matching macOS runners. When `runner.os == 'macOS'` and `MACOS_SIGNING_P12` exists, the `package` job imports the certificate into a throwaway keychain and exports `APPLE_SIGNING_IDENTITY` (from the repository variable `APPLE_SIGNING_IDENTITY`) before packaging; without those three settings the step is skipped and artifacts stay unsigned. Published artifacts to date are unsigned.
+`.github/workflows/release.yml` builds both the Apple Silicon and Intel DMGs on `macos-15-intel` runners with `scripts/package-gpui-macos.sh`: the Intel DMG is a native build, while the Apple Silicon DMG is cross-compiled with `MACOS_TARGET_TRIPLE=aarch64-apple-darwin`. GitHub's arm64 hosted runners are frequently capacity constrained and jobs may queue until they are cancelled, which is why the arm64 job does not use a `macos-15` runner. When `runner.os == 'macOS'` and `MACOS_SIGNING_P12` exists, the `package` job imports the certificate into a throwaway keychain and exports `APPLE_SIGNING_IDENTITY` (from the repository variable `APPLE_SIGNING_IDENTITY`) before packaging; without those three settings the step is skipped and artifacts stay unsigned. Published artifacts to date are unsigned.
 
 Prepare on GitHub:
 

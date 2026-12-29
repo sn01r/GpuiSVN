@@ -70,8 +70,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          # macOS arm64 hosted runners are capacity constrained and jobs often
+          # sit queued until GitHub cancels them. Cross-compile the Apple
+          # Silicon build on the Intel runner instead, which is reliably
+          # available and produces the same aarch64 artifact.
+          - os: macos-15-intel
             artifact: macos-arm64
+            rust_target: aarch64-apple-darwin
             command: bash scripts/package-gpui-macos.sh
             files: gpui-app/dist/*.dmg
           - os: macos-15-intel
@@ -127,7 +132,12 @@ jobs:
           security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
           security find-identity -v -p codesigning "$keychain"
           echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+      - name: Add cross-compilation target
+        if: matrix.rust_target
+        run: rustup target add ${{ matrix.rust_target }}
       - name: Package
+        env:
+          MACOS_TARGET_TRIPLE: ${{ matrix.rust_target }}
         run: ${{ matrix.command }}
       - uses: actions/upload-artifact@v4
         with:
