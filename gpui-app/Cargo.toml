@@ -21,3 +21,9 @@ ureq = { version = "2", features = ["json"] }
 [dev-dependencies]
 # Headless UI tests (layout, scrolling, events) through gpui's TestAppContext.
 gpui-kit = { version = "~1.1", features = ["test-support"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 原生文件/目录选择框（IFileDialog），避免拉起 PowerShell 造成卡顿，并支持设置 owner 窗口。
+rfd = { version = "0.18", default-features = false }
+# 取 GPUI 窗口的 HWND 作为选择框 owner。
+raw-window-handle = "0.6"

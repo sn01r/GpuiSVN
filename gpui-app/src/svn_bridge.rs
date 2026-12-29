@@ -827,11 +827,14 @@ mod open_command_tests {
 
 /// 弹出系统目录选择框；取消或平台不支持时返回 `None`。
 ///
+/// `owner_hwnd` 是 Windows 主窗口的 HWND，交给原生对话框作 owner，弹窗归属主窗口
+/// 并自动置前；其他平台忽略该参数。
+///
 /// 阻塞的选框调用跑在 SVN 运行时上：GPUI 的 executor 不是 Tokio runtime，
 /// 在 GPUI 任务里直接 `spawn_blocking` 会 panic。
-pub async fn pick_folder() -> Option<String> {
-    let picked = run(async {
-        tokio::task::spawn_blocking(pick_folder_blocking)
+pub async fn pick_folder(owner_hwnd: Option<isize>) -> Option<String> {
+    let picked = run(async move {
+        tokio::task::spawn_blocking(move || pick_folder_blocking(owner_hwnd))
             .await
             .map_err(|error| format!("目录选择中断: {error}"))
     })
@@ -840,7 +843,7 @@ pub async fn pick_folder() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn pick_folder_blocking() -> Option<String> {
+fn pick_folder_blocking(_owner_hwnd: Option<isize>) -> Option<String> {
     let output = Command::new("osascript")
         .args(["-e", "POSIX path of (choose folder)"])
         .output()
@@ -851,41 +854,17 @@ fn pick_folder_blocking() -> Option<String> {
     normalize_picked_path(&output.stdout)
 }
 
-/// Windows 用 PowerShell 调系统文件夹选择框；选中路径按 UTF-8 十六进制输出，
-/// 避免控制台代码页把中文等非 ASCII 路径弄乱。
+/// Windows 直接在本进程弹原生 `IFileDialog`（rfd）：不用再拉起 PowerShell，
+/// 弹窗即时出现，且通过 owner HWND 保证在前台。
 #[cfg(target_os = "windows")]
-fn pick_folder_blocking() -> Option<String> {
-    let script = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.ShowNewFolderButton = $true
-if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($dialog.SelectedPath)
-    [Console]::Out.Write([System.BitConverter]::ToString($bytes).Replace('-', ''))
-}
-"#;
-    let output = run_powershell(script)?;
-    decode_hex_path(&output.stdout).and_then(normalize_picked_string)
-}
-
-#[cfg(target_os = "windows")]
-fn run_powershell(script: &str) -> Option<std::process::Output> {
-    // Windows PowerShell 5.1 在所有 Win10/11 上都有；没有时再试 PowerShell 7。
-    for program in ["powershell", "pwsh"] {
-        let mut command = Command::new(program);
-        command.args(["-NoProfile", "-STA", "-Command", script]);
-        no_console_window(&mut command);
-        if let Ok(output) = command.output() {
-            if output.status.success() {
-                return Some(output);
-            }
-        }
-    }
-    None
+fn pick_folder_blocking(owner_hwnd: Option<isize>) -> Option<String> {
+    file_dialog(owner_hwnd)
+        .pick_folder()
+        .and_then(|path| normalize_picked_string(path.to_string_lossy().into_owned()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn pick_folder_blocking() -> Option<String> {
+fn pick_folder_blocking(_owner_hwnd: Option<isize>) -> Option<String> {
     for (program, args) in [
         ("zenity", vec!["--file-selection", "--directory"]),
         ("kdialog", vec!["--getexistingdirectory", "."]),
@@ -903,9 +882,10 @@ fn pick_folder_blocking() -> Option<String> {
 }
 
 /// 弹出系统文件选择框，`default_dir` 用作起始目录；取消或平台不支持时返回 `None`。
-pub async fn pick_file(default_dir: Option<String>) -> Option<String> {
+/// `owner_hwnd` 语义同 [`pick_folder`]。
+pub async fn pick_file(default_dir: Option<String>, owner_hwnd: Option<isize>) -> Option<String> {
     let picked = run(async move {
-        tokio::task::spawn_blocking(move || pick_file_blocking(default_dir))
+        tokio::task::spawn_blocking(move || pick_file_blocking(default_dir, owner_hwnd))
             .await
             .map_err(|error| format!("文件选择中断: {error}"))
     })
@@ -914,7 +894,7 @@ pub async fn pick_file(default_dir: Option<String>) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn pick_file_blocking(default_dir: Option<String>) -> Option<String> {
+fn pick_file_blocking(default_dir: Option<String>, _owner_hwnd: Option<isize>) -> Option<String> {
     let script = match default_dir.filter(|dir| !dir.trim().is_empty()) {
         Some(dir) => format!(
             "POSIX path of (choose file default location (POSIX file \"{}\"))",
@@ -933,33 +913,60 @@ fn pick_file_blocking(default_dir: Option<String>) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn pick_file_blocking(default_dir: Option<String>) -> Option<String> {
-    let mut script = String::from(
-        r#"Add-Type -AssemblyName System.Windows.Forms
-$dialog = New-Object System.Windows.Forms.OpenFileDialog
-$dialog.Multiselect = $false
-"#,
-    );
+fn pick_file_blocking(default_dir: Option<String>, owner_hwnd: Option<isize>) -> Option<String> {
+    let mut dialog = file_dialog(owner_hwnd);
     if let Some(dir) = default_dir.filter(|dir| !dir.trim().is_empty()) {
-        // PowerShell 单引号字符串里单引号要写成两个。
-        script.push_str(&format!(
-            "$dialog.InitialDirectory = '{}'\n",
-            dir.replace('\'', "''")
-        ));
+        dialog = dialog.set_directory(&dir);
     }
-    script.push_str(
-        r#"if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($dialog.FileName)
-    [Console]::Out.Write([System.BitConverter]::ToString($bytes).Replace('-', ''))
+    dialog
+        .pick_file()
+        .and_then(|path| normalize_picked_string(path.to_string_lossy().into_owned()))
 }
-"#,
-    );
-    let output = run_powershell(&script)?;
-    decode_hex_path(&output.stdout).and_then(normalize_picked_string)
+
+#[cfg(target_os = "windows")]
+fn file_dialog(owner_hwnd: Option<isize>) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    match owner_hwnd {
+        Some(hwnd) => dialog.set_parent(&ParentWindow(hwnd)),
+        None => dialog,
+    }
+}
+
+/// 把从 GPUI 窗口取出的 HWND 重新包装成 `raw_window_handle` 类型交给 rfd；
+/// rfd 只在 `set_parent` 时读一次窗口句柄。
+#[cfg(target_os = "windows")]
+struct ParentWindow(isize);
+
+#[cfg(target_os = "windows")]
+impl raw_window_handle::HasWindowHandle for ParentWindow {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let hwnd = std::num::NonZeroIsize::new(self.0)
+            .ok_or(raw_window_handle::HandleError::Unavailable)?;
+        let raw = raw_window_handle::RawWindowHandle::Win32(
+            raw_window_handle::Win32WindowHandle::new(hwnd),
+        );
+        // SAFETY: HWND 来自仍存活的 GPUI 窗口；选择框打开期间主窗口不会被关闭。
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl raw_window_handle::HasDisplayHandle for ParentWindow {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        let raw = raw_window_handle::RawDisplayHandle::Windows(
+            raw_window_handle::WindowsDisplayHandle::new(),
+        );
+        // SAFETY: 空的 Windows 显示句柄，不引用任何 Rust 数据。
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(raw) })
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn pick_file_blocking(_default_dir: Option<String>) -> Option<String> {
+fn pick_file_blocking(_default_dir: Option<String>, _owner_hwnd: Option<isize>) -> Option<String> {
     for (program, args) in [
         ("zenity", vec!["--file-selection"]),
         ("kdialog", vec!["--getopenfilename", "."]),
@@ -979,21 +986,6 @@ fn pick_file_blocking(_default_dir: Option<String>) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn escape_applescript_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Windows PowerShell 以 UTF-8 十六进制输出的路径（如 `433A5C...`）还原为字符串。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn decode_hex_path(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?.trim();
-    if text.is_empty() || text.len() % 2 != 0 {
-        return None;
-    }
-    let mut decoded = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
-        let pair = std::str::from_utf8(pair).ok()?;
-        decoded.push(u8::from_str_radix(pair, 16).ok()?);
-    }
-    String::from_utf8(decoded).ok()
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -1018,17 +1010,7 @@ fn normalize_picked_string(mut path: String) -> Option<String> {
 
 #[cfg(test)]
 mod picker_path_tests {
-    use super::{decode_hex_path, normalize_picked_path};
-
-    #[test]
-    fn decodes_utf8_hex_from_windows_powershell() {
-        let path = r"C:\工作副本\项目";
-        let hex: String = path.bytes().map(|byte| format!("{byte:02X}")).collect();
-        assert_eq!(decode_hex_path(hex.as_bytes()).as_deref(), Some(path));
-        assert_eq!(decode_hex_path(b""), None);
-        assert_eq!(decode_hex_path(b"ZZ"), None);
-        assert_eq!(decode_hex_path(b"ABC"), None);
-    }
+    use super::normalize_picked_path;
 
     #[test]
     fn normalizes_trailing_separators_and_keeps_windows_drive_root() {

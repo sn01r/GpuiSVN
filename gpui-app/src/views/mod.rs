@@ -72,7 +72,9 @@ pub fn no_workspace(this: &mut AppView, cx: &mut Context<AppView>, p: &Palette) 
                         .icon(IconName::FolderOpen)
                         .label(lang.pick("打开本地副本", "Open working copy"))
                         .disabled(this.picker_open)
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_and_open(cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.pick_and_open(window, cx)),
+                        ),
                 )
                 .child(
                     gpui_kit::component::button::Button::new("welcome-checkout")
