@@ -686,14 +686,15 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn pick_and_open(&mut self, cx: &mut Context<Self>) {
+    pub fn pick_and_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker_open {
             return;
         }
         self.picker_open = true;
         cx.notify();
+        let owner = picker_owner(window);
         cx.spawn(async move |this, cx| {
-            let folder = svn_bridge::pick_folder().await;
+            let folder = svn_bridge::pick_folder(owner).await;
             let _ = this.update(cx, |this, cx| {
                 this.picker_open = false;
                 if let Some(folder) = folder {
@@ -3179,8 +3180,9 @@ impl AppView {
         self.picker_open = true;
         cx.notify();
         let entity = self.checkout_path.clone();
+        let owner = picker_owner(window);
         cx.spawn_in(window, async move |this, cx| {
-            let folder = svn_bridge::pick_folder().await;
+            let folder = svn_bridge::pick_folder(owner).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.picker_open = false;
                 if let Some(folder) = folder {
@@ -5185,8 +5187,9 @@ impl AppView {
         };
         self.picker_open = true;
         cx.notify();
+        let owner = picker_owner(window);
         cx.spawn_in(window, async move |this, cx| {
-            let folder = svn_bridge::pick_folder().await;
+            let folder = svn_bridge::pick_folder(owner).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.picker_open = false;
                 if let Some(folder) = folder {
@@ -5211,8 +5214,9 @@ impl AppView {
         };
         self.picker_open = true;
         cx.notify();
+        let owner = picker_owner(window);
         cx.spawn_in(window, async move |this, cx| {
-            let folder = svn_bridge::pick_folder().await;
+            let folder = svn_bridge::pick_folder(owner).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.picker_open = false;
                 if let Some(folder) = folder {
@@ -5464,8 +5468,9 @@ impl AppView {
         self.picker_open = true;
         cx.notify();
         let default_dir = self.current_path.clone();
+        let owner = picker_owner(window);
         cx.spawn_in(window, async move |this, cx| {
-            let picked = svn_bridge::pick_file(default_dir).await;
+            let picked = svn_bridge::pick_file(default_dir, owner).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.picker_open = false;
                 if let Some(picked) = picked {
@@ -6070,7 +6075,9 @@ impl AppView {
                             .icon(IconName::Plus)
                             .label(lang.pick("添加本地副本", "Add local copy"))
                             .disabled(self.busy || self.picker_open)
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_and_open(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pick_and_open(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("add-remote-copy")
@@ -6383,6 +6390,25 @@ fn window_control_button(
         .active(|style| style.bg(active_bg).text_color(hover_fg))
         .window_control_area(area)
         .child(Icon::new(icon).small())
+}
+
+/// Windows 上取 GPUI 窗口的 HWND，交给原生选择框作为 owner，保证弹窗在前台。
+#[cfg(target_os = "windows")]
+fn picker_owner(window: &Window) -> Option<isize> {
+    use raw_window_handle::RawWindowHandle;
+    // Window 自身有个同名的 `window_handle()` 返回 GPUI 句柄，这里必须显式调用 trait 方法。
+    let handle = <Window as raw_window_handle::HasWindowHandle>::window_handle(window)
+        .ok()?
+        .as_raw();
+    match handle {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn picker_owner(_window: &Window) -> Option<isize> {
+    None
 }
 
 impl Render for AppView {
