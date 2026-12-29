@@ -66,7 +66,7 @@ codesign -dv --verbose=4 gpui-app/dist/GpuiSVN.app
 
 ## GitHub 发布
 
-`.github/workflows/release.yml` 在 `macos-15-intel` 运行器上调用 `scripts/package-gpui-macos.sh` 构建 Apple Silicon 与 Intel DMG：Intel 包为原生构建，Apple Silicon 包则通过 `MACOS_TARGET_TRIPLE=aarch64-apple-darwin` 交叉编译。GitHub 的 arm64 托管运行器常年容量紧张，任务可能一直排队直到被取消，因此 arm64 作业不再使用 `macos-15` 运行器。`package` 作业在 `runner.os == 'macOS'` 且配置了 `MACOS_SIGNING_P12` 时，会把证书导入一次性钥匙串并导出 `APPLE_SIGNING_IDENTITY`（取自仓库变量 `APPLE_SIGNING_IDENTITY`），随后由打包脚本完成签名；三项配置缺失时该步骤跳过，产物回到未签名状态。已发布的历史版本产物均未签名，在声明签名或公证之前需要先配置这些身份。
+`.github/workflows/release.yml` 在同一个 `package` 作业里，于 `macos-15-intel` 运行器上调用 `scripts/package-gpui-macos.sh` 构建 Apple Silicon 与 Intel 两个 DMG：Intel 包为原生构建，Apple Silicon 包则通过 `MACOS_TARGET_TRIPLE=aarch64-apple-darwin` 交叉编译；两次构建都带 `MACOS_KEEP_DIST=1`，避免第二次构建清掉第一次的 DMG。GitHub 的托管 macOS 运行器常年容量紧张，任务可能一直排队直到被取消，因此两个架构都不使用 arm64 运行器，并且合并到同一个作业中、只占用一个运行器。`package` 作业在 `runner.os == 'macOS'` 且配置了 `MACOS_SIGNING_P12` 时，会把证书导入一次性钥匙串并导出 `APPLE_SIGNING_IDENTITY`（取自仓库变量 `APPLE_SIGNING_IDENTITY`），随后由打包脚本完成签名；三项配置缺失时该步骤跳过，产物回到未签名状态。已发布的历史版本产物均未签名，在声明签名或公证之前需要先配置这些身份。
 
 GitHub 侧需要准备：
 

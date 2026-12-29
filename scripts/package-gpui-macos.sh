@@ -66,7 +66,16 @@ esac
 
 DIST="$ROOT/gpui-app/dist"
 APP="$DIST/GpuiSVN.app"
-rm -rf "$DIST"
+DMG="$DIST/GpuiSVN_${VERSION}_${ARCH}.dmg"
+# CI builds both architectures in one job. With MACOS_KEEP_DIST=1 keep the DMGs
+# already produced for the other architecture and only replace this run's app
+# bundle and DMG; otherwise start from a clean dist directory.
+if [ "${MACOS_KEEP_DIST:-}" = "1" ]; then
+  rm -rf "$APP"
+  rm -f "$DMG"
+else
+  rm -rf "$DIST"
+fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 755 "$BIN" "$APP/Contents/MacOS/GpuiSVN"
 if [ -f gpui-app/assets/icons/icon.icns ]; then
@@ -111,8 +120,6 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && ! $DEBUG; then
 else
   echo "[gpui] unsigned build (set APPLE_SIGNING_IDENTITY to sign)"
 fi
-
-DMG="$DIST/GpuiSVN_${VERSION}_${ARCH}.dmg"
 
 # Staging lives outside dist/ so the release glob dist/*.dmg never matches the
 # intermediate read-write image.

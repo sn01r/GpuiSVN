@@ -70,18 +70,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS arm64 hosted runners are capacity constrained and jobs often
-          # sit queued until GitHub cancels them. Cross-compile the Apple
-          # Silicon build on the Intel runner instead, which is reliably
-          # available and produces the same aarch64 artifact.
+          # Both macOS DMGs are built in one job on the Intel runner. Hosted
+          # macOS runners are capacity constrained and every extra macOS job
+          # is another chance to sit queued until GitHub cancels it, so one
+          # runner building both architectures is safer than two parallel jobs.
           - os: macos-15-intel
-            artifact: macos-arm64
-            rust_target: aarch64-apple-darwin
-            command: bash scripts/package-gpui-macos.sh
-            files: gpui-app/dist/*.dmg
-          - os: macos-15-intel
-            artifact: macos-x64
-            command: bash scripts/package-gpui-macos.sh
+            artifact: macos
+            rust_targets: aarch64-apple-darwin x86_64-apple-darwin
+            command: |
+              MACOS_KEEP_DIST=1 MACOS_TARGET_TRIPLE=x86_64-apple-darwin bash scripts/package-gpui-macos.sh
+              MACOS_KEEP_DIST=1 MACOS_TARGET_TRIPLE=aarch64-apple-darwin bash scripts/package-gpui-macos.sh
             files: gpui-app/dist/*.dmg
           - os: ubuntu-22.04
             artifact: linux-x64
@@ -133,11 +131,9 @@ jobs:
           security find-identity -v -p codesigning "$keychain"
           echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
       - name: Add cross-compilation target
-        if: matrix.rust_target
-        run: rustup target add ${{ matrix.rust_target }}
+        if: matrix.rust_targets
+        run: rustup target add ${{ matrix.rust_targets }}
       - name: Package
-        env:
-          MACOS_TARGET_TRIPLE: ${{ matrix.rust_target }}
         run: ${{ matrix.command }}
       - uses: actions/upload-artifact@v4
         with:
