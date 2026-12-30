@@ -134,6 +134,22 @@ build_plain_dmg() {
   hdiutil create -volname "$VOLNAME" -srcfolder "$APP" -ov -format UDZO "$DMG" >/dev/null
 }
 
+# Finder and Spotlight may still hold the freshly mounted image right after the
+# AppleScript layout pass. A single `hdiutil detach` then fails with "Resource
+# busy" and the build silently falls back to the plain layout, which is exactly
+# what happened for the second architecture in a combined CI job. Retry, asking
+# Finder to eject in between, before giving up.
+detach_volume() {
+  local target="$1" attempt
+  [ -e "$target" ] || return 0
+  for attempt in 1 2 3 4 5; do
+    hdiutil detach "$target" -force >/dev/null 2>&1 && return 0
+    osascript -e "tell application \"Finder\" to eject disk \"$VOLNAME\"" >/dev/null 2>&1 || true
+    sleep 2
+  done
+  return 1
+}
+
 build_styled_dmg() {
   local staging="$WORK/staging" rw="$WORK/dmg-rw.dmg" mount guide_line=""
 
@@ -149,10 +165,15 @@ build_styled_dmg() {
   fi
 
   if [ -d "/Volumes/$VOLNAME" ]; then
-    # Finder would resolve `disk "$VOLNAME"` to the already-mounted volume and the
-    # layout would be applied to the wrong window.
-    echo "[gpui] WARNING: /Volumes/$VOLNAME is mounted, eject it to style the DMG" >&2
-    return 1
+    # A leftover mount from an earlier build in the same job (for example the
+    # previous architecture) would capture `disk "$VOLNAME"` and apply the
+    # layout to the wrong window, so detach it first instead of giving up.
+    echo "[gpui] WARNING: /Volumes/$VOLNAME is already mounted, detaching it first" >&2
+    if ! detach_volume "/Volumes/$VOLNAME"; then
+      echo "[gpui] cannot detach /Volumes/$VOLNAME" >&2
+      return 1
+    fi
+    sleep 1
   fi
 
   hdiutil create -volname "$VOLNAME" -srcfolder "$staging" -ov -format UDRW "$rw" >/dev/null || return 1
@@ -182,12 +203,12 @@ $guide_line
 end tell
 APPLESCRIPT
   then
-    hdiutil detach "$mount" -force >/dev/null 2>&1
+    detach_volume "$mount" || true
     return 1
   fi
 
   sync
-  hdiutil detach "$mount" -force >/dev/null || return 1
+  detach_volume "$mount" || return 1
   hdiutil convert "$rw" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null || return 1
   rm -rf "$staging" "$rw"
 }
@@ -218,6 +239,7 @@ else
       echo "[gpui] styled DMG ready"
     else
       echo "[gpui] WARNING: styled DMG failed, falling back to plain layout" >&2
+      detach_volume "/Volumes/$VOLNAME" >/dev/null 2>&1 || true
       build_plain_dmg
     fi
   fi
