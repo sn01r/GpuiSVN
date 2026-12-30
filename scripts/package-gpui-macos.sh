@@ -101,6 +101,21 @@ build_styled_dmg() {
 
   if [ -f "$GUIDE" ]; then
     sed -e "s/{{APP_NAME}}/$VOLNAME/g" -e "s/{{VOLUME}}/$VOLNAME/g" "$GUIDE" > "$staging/$GUIDE_NAME" || return 1
+    # 用 Rez/SetFile 给 Install Guide.html 绑定自定义 Finder 图标。
+    # guide.icns 的字形按标准文档图标比例占满 256 画布（约 214x250），
+    # 在 72px 图标格子里约 60x70，与 GpuiSVN.app（72x72）视觉同大。
+    if [ -f "$ASSETS/guide.icns" ] && command -v Rez >/dev/null 2>&1 && command -v SetFile >/dev/null 2>&1 && command -v xxd >/dev/null 2>&1; then
+      guide_icon="$WORK/guide-icon.r"
+      {
+        echo "data 'icns' (-16455) {"
+        xxd -p -u -c 32 "$ASSETS/guide.icns" | sed 's/.*/  $"&"/'
+        echo "};"
+      } > "$guide_icon"
+      if ! Rez -append "$guide_icon" -o "$staging/$GUIDE_NAME" >/dev/null 2>&1 ||
+         ! SetFile -a C "$staging/$GUIDE_NAME"; then
+        echo "[gpui] WARNING: failed to attach custom Install Guide icon" >&2
+      fi
+    fi
     guide_line="    set position of item \"$GUIDE_NAME\" of container window to {$GUIDE_X, $ICON_Y}"
   fi
 
