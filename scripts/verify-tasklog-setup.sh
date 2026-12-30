@@ -164,8 +164,7 @@ PY
 rm -rf "$STAGE"
 
 echo "== 检出待更新副本（r1，用于更新日志）与提交者副本"
-CO_OUT="$VERIFY_ROOT/.checkout-output.txt"
-"$REAL_SVN" checkout "$URL" "$VERIFY_ROOT/wc-update" > "$CO_OUT"
+"$REAL_SVN" checkout -q -r 1 "$URL" "$VERIFY_ROOT/wc-update"
 "$REAL_SVN" checkout -q "$URL" "$VERIFY_ROOT/wc-committer"
 
 echo "== 提交 r2（修改 13、新增 6、删除 3）"
@@ -191,7 +190,12 @@ for index in 2047 2048 2049; do
 done
 "$REAL_SVN" commit -q -m "verify: update demo (r2)" "$VERIFY_ROOT/wc-committer"
 
-echo "== 统计更新输出（在探针副本上执行一次真实更新后删除）"
+echo "== 统计检出与更新输出（在探针上真实执行后删除）"
+# 检出按仓库当前 HEAD（r2）统计，与用户在检出页实际得到的结果一致。
+CO_OUT="$VERIFY_ROOT/.checkout-output.txt"
+PROBE_CO="$VERIFY_ROOT/.probe-checkout"
+"$REAL_SVN" checkout "$URL" "$PROBE_CO" > "$CO_OUT"
+rm -rf "$PROBE_CO"
 PROBE="$VERIFY_ROOT/.probe-update"
 cp -R "$VERIFY_ROOT/wc-update" "$PROBE"
 "$REAL_SVN" update "$PROBE" > "$VERIFY_ROOT/.update-output.txt"
@@ -246,11 +250,11 @@ cat > "$VERIFY_ROOT/INFO.txt" <<EOF
   自定义延迟：TASKLOG_SVN_DELAY=8 $VERIFY_ROOT/start-slow.sh
 
 预期结果（由真实 SVN 输出统计）：
-  检出 checkout-target：文件动作 ${CO_ACTIONS} 条（${CO_COUNTS}），输出共 ${CO_LINES} 行
+  检出 checkout-target（仓库 HEAD = r2）：文件动作 ${CO_ACTIONS} 条（${CO_COUNTS}），输出共 ${CO_LINES} 行
     → 超过 2000 条上限：面板保留最近 2000 条并显示「显示最近 2000 / ${CO_LINES}」，
       动作计数仍按全部 ${CO_ACTIONS} 条累计。
   更新 wc-update（r1 → r2）：文件动作 ${UP_ACTIONS} 条（${UP_COUNTS}），输出共 ${UP_LINES} 行
-    → 动作计数应显示 U/D/A 与上述一致；更新结果清单应列出 ${UP_ACTIONS} 个文件。
+    → 动作计数应显示 U/D/A 与上述一致；更新结果清单应列出 ${UP_ACTIONS} 个条目（含新增目录 docs/new）。
 
 重测：
   只重测更新：$ROOT/scripts/verify-tasklog-setup.sh --reset-wc
