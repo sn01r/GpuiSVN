@@ -43,3 +43,4 @@ gpui-app/dist
 
 # local editor state
 /.zed/
+.workbuddy
