@@ -50,7 +50,7 @@ GpuiSVN 适合以工作副本审阅、选择提交和临时保存修改为主的
 
 GpuiSVN 一次只显示一个修订的图片，不做两个版本并排比对，也不计算像素差异。需要并排查看时交给配置的外部比对工具，两个修订按原始字节导出给它。本地暂存基于应用保存的补丁与未纳管文件快照，不与 SVN 原生 Shelf 互通，也不提供 Cornerstone 式的多版本 Checkpoint 管理。
 
-Switch 与 Merge 已提供应用内界面；删除分支／标签和 svn:mergeinfo 可视化仍需命令行或其他客户端。
+Switch 与 Merge 已提供应用内界面；删除分支／标签和 svn:mergeinfo 可视化仍需命令行或其他客户端。macOS Finder 与 Windows 资源管理器集成（右键菜单、状态徽标等）未提供。
 
 ## 安装
 

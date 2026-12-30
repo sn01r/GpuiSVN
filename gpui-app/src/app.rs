@@ -26,8 +26,10 @@ use crate::model::{
     self, changed_count, conflicted_count, missing_count, unversioned_count, Page, StashEntry,
     StatusFilter,
 };
+use crate::preview_cache::{DiffCacheKey, PreviewCache};
 use crate::remote::{ancestor_paths, path_under_root, RemoteBrowse, ROOT};
 use crate::svn_bridge;
+use crate::task_log::{TaskLog, TaskStage};
 use crate::ui::{palette, Palette};
 use crate::views;
 
@@ -151,8 +153,18 @@ pub struct AppView {
     pub name_prompt: Option<NamePrompt>,
     /// 正在运行的可取消任务（检出/更新/提交）。
     pub task: Option<RunningTask>,
+    /// 最近一次检出 / 更新的通知日志；取消或失败后仍保留供查看。
+    pub task_log: Option<TaskLog>,
+    /// 日志代次：每次开始新任务递增，用来丢弃旧任务迟到的输出行。
+    task_log_generation: u64,
+    /// 通知日志虚拟列表的滚动句柄。
+    pub task_log_scroll: UniformListScrollHandle,
     /// 检出失败的结果态，留在检出页内联展示，不随顶部横幅消失。
     pub checkout_error: Option<String>,
+    /// 检出失败是否因工作副本被锁定（E155004），用于展示清理 / 重试入口。
+    pub checkout_locked: bool,
+    /// 检出遇锁后清理失败的原因，显示在重试入口之前。
+    pub checkout_cleanup_error: Option<String>,
     /// 侧边栏搜索：匹配显示名与工作副本完整路径。
     pub sidebar_search: Entity<InputState>,
     pub auth_username: Entity<InputState>,
@@ -241,6 +253,10 @@ pub struct AppView {
     pub update_diff_state: Option<Entity<DiffState>>,
     /// 更新页 Diff 视图的模式：`false` 行内，`true` 并排。
     pub update_diff_split: bool,
+    /// 更新页近期看过的差异结果（LRU）：重复点开同一修订对时直接复用。
+    pub update_diff_cache: PreviewCache,
+    /// 正在后台预取的更新结果差异键，避免同一文件重复预取。
+    pub update_diff_prefetch: Option<DiffCacheKey>,
     /// Heights of the changed-files / diff split inside the right pane.
     pub update_detail_split: Entity<ResizableState>,
     /// Cleared until the update split has been given its default height once.
@@ -369,6 +385,7 @@ impl AppView {
         });
         let proxy_password = load_proxy_password(&cfg);
 
+        let default_split = cfg.default_diff_view.eq_ignore_ascii_case("split");
         let mut this = Self {
             page: Page::Workspace,
             current_path: cfg.last_workspace.clone(),
@@ -394,7 +411,7 @@ impl AppView {
             diff_request: None,
             diff_task: None,
             diff_state: None,
-            diff_split: false,
+            diff_split: default_split,
             conflict: ConflictState::default(),
             conflict_editor,
             conflict_scroll: ScrollHandle::new(),
@@ -413,7 +430,14 @@ impl AppView {
             branch_picker: None,
             name_prompt: None,
             task: None,
+            task_log: None,
+            task_log_generation: 0,
+            task_log_scroll: UniformListScrollHandle::new(),
+            update_diff_cache: PreviewCache::new(super::update_preview::DIFF_CACHE_CAPACITY),
+            update_diff_prefetch: None,
             checkout_error: None,
+            checkout_locked: false,
+            checkout_cleanup_error: None,
             sidebar_search,
             auth_username,
             auth_password,
@@ -445,7 +469,7 @@ impl AppView {
             log_diff_scroll: UniformListScrollHandle::new(),
             log_diff_h_scroll: ScrollHandle::new(),
             log_diff_state: None,
-            log_diff_split: false,
+            log_diff_split: default_split,
             log_diff_image: None,
             log_diff_binary: false,
             log_detail_split: cx.new(|_| ResizableState::default()),
@@ -464,7 +488,7 @@ impl AppView {
             update_diff_scroll: UniformListScrollHandle::new(),
             update_diff_h_scroll: ScrollHandle::new(),
             update_diff_state: None,
-            update_diff_split: false,
+            update_diff_split: default_split,
             update_diff_image: None,
             update_diff_binary: false,
             update_detail_split: cx.new(|_| ResizableState::default()),
@@ -738,6 +762,148 @@ impl AppView {
         cx.write_to_clipboard(ClipboardItem::new_string(path));
         self.notice = Some(self.lang().pick("路径已复制", "Path copied").into());
         cx.notify();
+    }
+
+    /// 复制项目的仓库 URL：按项目自身路径查询 `svn info`，不依赖当前打开的工作区。
+    pub fn copy_project_url(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = svn_bridge::run(async move {
+                svn_core::svn::info(&path).await.map_err(|e| e.to_string())
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(info) if !info.url.trim().is_empty() => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(info.url));
+                        this.notice = Some(
+                            this.lang()
+                                .pick("仓库 URL 已复制", "Repository URL copied")
+                                .into(),
+                        );
+                    }
+                    Ok(_) => {
+                        this.notice = Some(
+                            this.lang()
+                                .pick("该项目没有仓库 URL", "This project has no repository URL")
+                                .into(),
+                        );
+                    }
+                    Err(error) => {
+                        this.error = Some(format!(
+                            "{}: {}",
+                            this.lang()
+                                .pick("无法读取仓库 URL", "Failed to read repository URL"),
+                            error
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 开始新的检出 / 更新任务日志；非这两类任务不记录。返回本次日志代次。
+    fn start_task_log(&mut self, kind: TaskKind, cx: &mut Context<Self>) -> u64 {
+        self.task_log_generation = self.task_log_generation.wrapping_add(1);
+        if matches!(kind, TaskKind::Checkout | TaskKind::Update) {
+            self.task_log = Some(TaskLog::new(kind));
+            self.task_log_scroll = UniformListScrollHandle::new();
+            cx.notify();
+        }
+        self.task_log_generation
+    }
+
+    /// 接收一行 SVN 输出：解析动作、追加日志；未暂停时自动跟随到底部。
+    pub(crate) fn push_task_log(&mut self, generation: u64, line: String, cx: &mut Context<Self>) {
+        if generation != self.task_log_generation {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let Some(log) = self.task_log.as_ref() else {
+            return;
+        };
+        // 用户上滚后暂停自动跟随，直到点击「Jump to latest」。
+        let follow = !log.paused && self.task_log_at_bottom();
+        if let Some(log) = self.task_log.as_mut() {
+            log.paused = !follow;
+            log.push(line, now);
+        }
+        if follow {
+            self.scroll_task_log_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// 任务结束（完成 / 失败 / 取消）：冻结阶段与耗时，条目保留可见。
+    pub(crate) fn finish_task_log(
+        &mut self,
+        kind: TaskKind,
+        generation: u64,
+        stage: TaskStage,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.task_log_generation {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(log) = self.task_log.as_mut() {
+            if log.kind == kind {
+                log.finish(stage, now);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 日志列表当前是否贴在底部（偏移为负，底部时 `-offset >= max_offset`）。
+    fn task_log_at_bottom(&self) -> bool {
+        let state = self.task_log_scroll.0.borrow();
+        let max = state.base_handle.max_offset().y;
+        if max <= px(1.) {
+            return true;
+        }
+        let offset = state.base_handle.offset().y;
+        -offset >= max - px(2.)
+    }
+
+    fn scroll_task_log_to_bottom(&self) {
+        let Some(log) = self.task_log.as_ref() else {
+            return;
+        };
+        if log.entries.is_empty() {
+            return;
+        }
+        self.task_log_scroll
+            .scroll_to_item_strict(log.entries.len() - 1, ScrollStrategy::Bottom);
+    }
+
+    /// 通知列表的「Jump to latest」：恢复自动跟随并跳到最新一行。
+    pub fn jump_task_log_to_latest(&mut self, cx: &mut Context<Self>) {
+        if let Some(log) = self.task_log.as_mut() {
+            log.paused = false;
+        }
+        self.scroll_task_log_to_bottom();
+        cx.notify();
+    }
+
+    /// 把后台任务的逐行输出转发到界面线程。
+    fn spawn_task_log_pump(
+        &mut self,
+        mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Some(line) = lines.recv().await {
+                if this
+                    .update(cx, |this, cx| this.push_task_log(generation, line, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 按工作副本相对路径查找状态条目（属性页启用条件用）。
@@ -1398,6 +1564,23 @@ impl AppView {
         cx.notify();
     }
 
+    /// 设置页选择默认对比视图：`unified` 或 `split`；立即套用到三个差异页并持久化。
+    pub fn set_default_diff_view(&mut self, view: &str, cx: &mut Context<Self>) {
+        let normalized = if view.eq_ignore_ascii_case("split") {
+            "split"
+        } else {
+            "unified"
+        };
+        if self.cfg.default_diff_view != normalized {
+            self.cfg.default_diff_view = normalized.into();
+            self.cfg.save();
+        }
+        let split = normalized == "split";
+        self.set_diff_split(split, cx);
+        self.set_log_diff_split(split, cx);
+        self.set_update_diff_split(split, cx);
+    }
+
     /// 日志 Diff 视图的行内 / 并排切换。
     pub fn set_log_diff_split(&mut self, split: bool, cx: &mut Context<Self>) {
         self.log_diff_split = split;
@@ -1432,6 +1615,23 @@ impl AppView {
     pub fn log_diff_line(&self, index: usize) -> Option<&str> {
         let diff = self.log_diff.as_ref()?;
         svn_core::diff_document::line_at(&diff.diff, &diff.line_offsets, index)
+    }
+
+    /// 更新结果页点击「遗留冲突」条目：直接跳到工作区冲突编辑器。
+    /// 状态表里已标记冲突的走 select_file 分派；尚未刷新的（如刚命中忽略
+    /// 规则的新冲突）直接开冲突面板，避免退化成空 diff。
+    pub fn open_update_conflict(&mut self, path: String, cx: &mut Context<Self>) {
+        self.update_files_tab = UpdateFilesTab::Result;
+        self.set_page(Page::Workspace, cx);
+        let conflicted = self
+            .statuses
+            .iter()
+            .any(|file| file.path == path && model::is_conflicted(file));
+        if conflicted {
+            self.select_file(path, cx);
+        } else {
+            self.load_conflict(path, cx);
+        }
     }
 
     pub fn load_conflict(&mut self, file: String, cx: &mut Context<Self>) {
@@ -2766,6 +2966,8 @@ impl AppView {
             return;
         };
         task.abort.abort();
+        let generation = self.task_log_generation;
+        self.finish_task_log(task.kind, generation, TaskStage::Cancelled, cx);
         self.busy = false;
         let lang = self.lang();
         self.notice = Some(format!(
@@ -2786,12 +2988,18 @@ impl AppView {
             return;
         };
         self.update_result = None;
+        let log_generation = self.start_task_log(TaskKind::Update, cx);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let sink: svn_core::svn::LineSink = Arc::new(move |line| {
+            let _ = tx.send(line);
+        });
         let handle = svn_bridge::spawn(async move {
-            svn_core::svn::update_with_result(&path, None)
+            svn_core::svn::update_with_result_with_log(&path, None, sink)
                 .await
                 .map_err(|e| e.to_string())
         });
         self.begin_task(TaskKind::Update, &handle, cx);
+        self.spawn_task_log_pump(rx, log_generation, cx);
         cx.spawn(async move |this, cx| {
             let result = handle.await;
             let _ = this.update(cx, |this, cx| {
@@ -2801,19 +3009,54 @@ impl AppView {
                 }
                 match result {
                     Ok(Ok(update)) => {
+                        this.finish_task_log(
+                            TaskKind::Update,
+                            log_generation,
+                            TaskStage::Completed,
+                            cx,
+                        );
+                        let lang = this.lang();
                         this.notice = Some(format!(
-                            "{}: {}",
-                            this.lang().pick("更新完成", "Update complete"),
-                            update.files.len()
+                            "{}: {}{}",
+                            lang.pick("更新完成", "Update complete"),
+                            update.files.len(),
+                            if update.has_conflicts {
+                                format!(
+                                    " · {}",
+                                    lang.pick(
+                                        "存在冲突，请在工作区解决",
+                                        "has conflicts, resolve in workspace"
+                                    )
+                                )
+                            } else {
+                                String::new()
+                            }
                         ));
                         this.update_result = Some(update);
                         // 更新完直接落在「更新结果」清单上，便于逐个文件看差异。
                         this.update_files_tab = UpdateFilesTab::Result;
                         this.refresh_workspace(cx);
                         this.load_incoming(cx);
+                        this.prefetch_update_diff(cx);
                     }
-                    Ok(Err(error)) => this.fail_with_retry(error, RetryAction::Update, cx),
-                    Err(error) => this.error = Some(error.to_string()),
+                    Ok(Err(error)) => {
+                        this.finish_task_log(
+                            TaskKind::Update,
+                            log_generation,
+                            TaskStage::Failed,
+                            cx,
+                        );
+                        this.fail_with_retry(error, RetryAction::Update, cx);
+                    }
+                    Err(error) => {
+                        this.finish_task_log(
+                            TaskKind::Update,
+                            log_generation,
+                            TaskStage::Failed,
+                            cx,
+                        );
+                        this.error = Some(error.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -2869,14 +3112,22 @@ impl AppView {
             return;
         }
         self.checkout_error = None;
+        self.checkout_locked = false;
+        self.checkout_cleanup_error = None;
         // 目标目录按下发时的值定格，用户随后改输入框也不会影响本次检出。
         let target = path.clone();
+        let log_generation = self.start_task_log(TaskKind::Checkout, cx);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let sink: svn_core::svn::LineSink = Arc::new(move |line| {
+            let _ = tx.send(line);
+        });
         let handle = svn_bridge::spawn(async move {
-            svn_core::svn::checkout(&url, &target, None)
+            svn_core::svn::checkout_with_log(&url, &target, None, sink)
                 .await
                 .map_err(|e| e.to_string())
         });
         self.begin_task(TaskKind::Checkout, &handle, cx);
+        self.spawn_task_log_pump(rx, log_generation, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await;
             let _ = this.update_in(cx, |this, _window, cx| {
@@ -2885,6 +3136,14 @@ impl AppView {
                 }
                 match result {
                     Ok(Ok(output)) => {
+                        this.finish_task_log(
+                            TaskKind::Checkout,
+                            log_generation,
+                            TaskStage::Completed,
+                            cx,
+                        );
+                        this.checkout_locked = false;
+                        this.checkout_cleanup_error = None;
                         this.notice = Some(
                             output
                                 .lines()
@@ -2897,23 +3156,42 @@ impl AppView {
                     }
                     // 失败文案直接落进检出页，本地化报错不依赖是否含英文 "Error"。
                     Ok(Err(error)) => {
-                        if let Some((kind, server, suggested)) =
-                            crate::connection::parse_connection_failure(&error)
-                        {
-                            this.prompt = Some(ConnectionPrompt {
-                                kind,
-                                server,
-                                suggested_username: suggested,
-                                legacy_tls: true,
-                                trust_certificate: true,
-                                remember: true,
-                                error: None,
-                            });
-                            this.pending_retry = Some(RetryAction::Checkout);
+                        this.finish_task_log(
+                            TaskKind::Checkout,
+                            log_generation,
+                            TaskStage::Failed,
+                            cx,
+                        );
+                        // 工作副本被锁时不做证书/凭据判断，改为提供清理后重试入口。
+                        let locked = svn_core::svn::is_working_copy_locked_error(&error);
+                        this.checkout_locked = locked;
+                        if !locked {
+                            if let Some((kind, server, suggested)) =
+                                crate::connection::parse_connection_failure(&error)
+                            {
+                                this.prompt = Some(ConnectionPrompt {
+                                    kind,
+                                    server,
+                                    suggested_username: suggested,
+                                    legacy_tls: true,
+                                    trust_certificate: true,
+                                    remember: true,
+                                    error: None,
+                                });
+                                this.pending_retry = Some(RetryAction::Checkout);
+                            }
                         }
                         this.checkout_error = Some(error);
                     }
-                    Err(error) => this.checkout_error = Some(error.to_string()),
+                    Err(error) => {
+                        this.finish_task_log(
+                            TaskKind::Checkout,
+                            log_generation,
+                            TaskStage::Failed,
+                            cx,
+                        );
+                        this.checkout_error = Some(error.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -2924,7 +3202,54 @@ impl AppView {
     /// 中止检出并清掉结果态；已写入磁盘的半成品目录由用户自行处理。
     pub fn cancel_checkout(&mut self, cx: &mut Context<Self>) {
         self.checkout_error = None;
+        self.checkout_locked = false;
+        self.checkout_cleanup_error = None;
         self.cancel_task(cx);
+    }
+
+    /// 检出遇工作副本锁后清理目标目录：失败原因留在检出页，成功后由用户手动重试。
+    pub fn cleanup_checkout(&mut self, cx: &mut Context<Self>) {
+        let path = self.checkout_path.read(cx).value().trim().to_string();
+        if path.is_empty() {
+            self.checkout_cleanup_error = Some(
+                self.lang()
+                    .pick("请先填写本地目录", "Enter the target folder first")
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.checkout_cleanup_error = None;
+        let handle = svn_bridge::spawn(async move {
+            svn_core::svn::cleanup(&path)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        self.begin_task(TaskKind::Cleanup, &handle, cx);
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.finish_task(cx) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(_)) => {
+                        this.checkout_locked = false;
+                        this.checkout_error = None;
+                        this.checkout_cleanup_error = None;
+                        this.notice = Some(
+                            this.lang()
+                                .pick("清理完成，可以重新检出", "Cleanup complete; retry checkout")
+                                .into(),
+                        );
+                    }
+                    Ok(Err(error)) => this.checkout_cleanup_error = Some(error),
+                    Err(error) => this.checkout_cleanup_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 打开远端浏览浮层：先解析仓库根，再懒加载根目录。
@@ -6660,6 +6985,9 @@ pub struct UpdateDiffRequest {
     pub target: String,
     pub old_rev: Option<u64>,
     pub new_rev: Option<u64>,
+    /// 更新结果带来的前后基准校验和；两侧都有时可走本地 BASE 对比。
+    pub old_checksum: Option<String>,
+    pub new_checksum: Option<String>,
 }
 
 /// 待更新版本的变更路径按修订本身比对（`-c`），新增与删除都能出差异。
@@ -6670,6 +6998,8 @@ pub(crate) fn incoming_diff_request(revision: u64, path: &str) -> UpdateDiffRequ
         target: format!("^/{}", path.trim_start_matches('/')),
         old_rev: Some(revision),
         new_rev: None,
+        old_checksum: None,
+        new_checksum: None,
     }
 }
 
@@ -6685,6 +7015,8 @@ pub(crate) fn updated_diff_request(file: &svn_core::svn::UpdatedFile) -> Option<
         target: file.target.clone(),
         old_rev: Some(file.old_revision),
         new_rev: Some(file.new_revision),
+        old_checksum: file.old_checksum.clone(),
+        new_checksum: file.new_checksum.clone(),
     })
 }
 
@@ -6973,11 +7305,16 @@ mod tests {
             old_revision: 2,
             new_revision: 3,
             target: "file:///repo/src/a.txt@3".into(),
+            old_checksum: Some("a".repeat(40)),
+            new_checksum: Some("b".repeat(40)),
         };
         let request = updated_diff_request(&file).unwrap();
         assert_eq!(request.revision, 3);
         assert_eq!(request.target, "file:///repo/src/a.txt@3");
         assert_eq!((request.old_rev, request.new_rev), (Some(2), Some(3)));
+        // 基准校验和随请求带出，供本地 BASE 对比定位 pristine。
+        assert_eq!(request.old_checksum, Some("a".repeat(40)));
+        assert_eq!(request.new_checksum, Some("b".repeat(40)));
         // 快照失败时两条修订都是 0，没有可比对的区间。
         let unknown = svn_core::svn::UpdatedFile {
             new_revision: 0,
@@ -7575,6 +7912,14 @@ fn project_item(
                 let _ = copy.update(cx, |this, cx| this.copy_project_path(path, cx));
             });
 
+        let (copy_url, copy_url_path) = path_for(&view);
+        let copy_url = PopupMenuItem::new(lang.pick("复制仓库 URL", "Copy repository URL"))
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| {
+                let path = copy_url_path.clone();
+                let _ = copy_url.update(cx, |this, cx| this.copy_project_url(path, cx));
+            });
+
         let (up, up_path) = path_for(&view);
         let up = PopupMenuItem::new(lang.pick("上移", "Move up"))
             .icon(IconName::ArrowUp)
@@ -7636,6 +7981,7 @@ fn project_item(
         menu.min_w(px(208.))
             .item(reveal)
             .item(copy)
+            .item(copy_url)
             .separator()
             .item(up)
             .item(down)

@@ -1,4 +1,5 @@
 use super::executor::{execute_svn, SvnError};
+use super::parser::parse_status_xml;
 use quick_xml::{events::Event, Reader};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -11,6 +12,9 @@ pub struct UpdatedFile {
     pub old_revision: u64,
     pub new_revision: u64,
     pub target: String,
+    /// 更新前后基准文件的校验和，供本地 BASE 对比定位 pristine。
+    pub old_checksum: Option<String>,
+    pub new_checksum: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -20,6 +24,8 @@ pub struct UpdateResult {
     pub error: Option<String>,
     pub files: Vec<UpdatedFile>,
     pub warning: Option<String>,
+    /// 更新结束后工作副本仍存在文本/属性/树冲突（含本次更新前遗留的）。
+    pub has_conflicts: bool,
 }
 
 #[derive(Default)]
@@ -27,6 +33,8 @@ pub(crate) struct Node {
     pub(crate) directory: bool,
     pub(crate) revision: u64,
     pub(crate) url: String,
+    /// 文件节点的内容校验和；目录没有该元素，保持为空。
+    pub(crate) checksum: String,
 }
 
 pub(crate) fn parse_nodes(xml: &str) -> Result<BTreeMap<String, Node>, SvnError> {
@@ -35,6 +43,7 @@ pub(crate) fn parse_nodes(xml: &str) -> Result<BTreeMap<String, Node>, SvnError>
     let mut path = String::new();
     let mut node = Node::default();
     let mut in_url = false;
+    let mut in_checksum = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) if e.name().as_ref() == b"entry" => {
@@ -57,13 +66,21 @@ pub(crate) fn parse_nodes(xml: &str) -> Result<BTreeMap<String, Node>, SvnError>
                 }
             }
             Ok(Event::Start(e)) if e.name().as_ref() == b"url" => in_url = true,
+            Ok(Event::Start(e)) if e.name().as_ref() == b"checksum" => in_checksum = true,
             Ok(Event::Text(e)) if in_url => {
                 node.url = e
                     .unescape()
                     .map_err(|e| SvnError::ParseError(e.to_string()))?
                     .into_owned();
             }
+            Ok(Event::Text(e)) if in_checksum => {
+                node.checksum = e
+                    .unescape()
+                    .map_err(|e| SvnError::ParseError(e.to_string()))?
+                    .into_owned();
+            }
             Ok(Event::End(e)) if e.name().as_ref() == b"url" => in_url = false,
+            Ok(Event::End(e)) if e.name().as_ref() == b"checksum" => in_checksum = false,
             Ok(Event::End(e)) if e.name().as_ref() == b"entry" => {
                 nodes.insert(path.clone(), std::mem::take(&mut node));
             }
@@ -195,29 +212,128 @@ pub(crate) fn updated_files(
                     .map(|node| node.revision)
                     .unwrap_or_else(|| parent_revision(after)),
                 target: format!("{}@{}", peg.url, peg.revision),
+                old_checksum: old
+                    .map(|node| node.checksum.clone())
+                    .filter(|checksum| !checksum.is_empty()),
+                new_checksum: new
+                    .map(|node| node.checksum.clone())
+                    .filter(|checksum| !checksum.is_empty()),
             },
         );
     }
     files.into_values().collect()
 }
 
+/// 更新后扫描工作副本冲突：`--no-ignore` 保证命中忽略规则的冲突（含树冲突）
+/// 不被隐藏；本次更新未触及但遗留冲突的路径以 `C` 条目补入结果清单，
+/// 其新旧修订相同（均为 BASE），供 UI 分流到冲突编辑器。
+pub(crate) async fn merge_conflicts(
+    path: &str,
+    files: &mut BTreeMap<String, UpdatedFile>,
+) -> Result<bool, SvnError> {
+    let xml = execute_svn(&["status", "--xml", "--no-ignore"], Some(path)).await?;
+    let conflicted: Vec<_> = parse_status_xml(&xml)?
+        .into_iter()
+        .filter(|entry| {
+            !entry.path.is_empty()
+                && entry.path != "."
+                && (entry.status_code == "conflicted" || entry.prop_status == "conflicted")
+        })
+        .collect();
+    if conflicted.is_empty() {
+        return Ok(false);
+    }
+    let missing: Vec<String> = conflicted
+        .iter()
+        .filter(|entry| !files.contains_key(&entry.path))
+        .map(|entry| super::operations::normalize_svn_target(&entry.path))
+        .collect();
+    let mut nodes = BTreeMap::new();
+    for group in missing.chunks(64) {
+        let mut args = vec!["info", "--xml", "--depth", "empty", "--"];
+        args.extend(group.iter().map(String::as_str));
+        nodes.extend(parse_nodes(&execute_svn(&args, Some(path)).await?)?);
+    }
+    for entry in conflicted {
+        if files.contains_key(&entry.path) {
+            continue;
+        }
+        let Some(node) = nodes.get(&entry.path) else {
+            continue;
+        };
+        files.insert(
+            entry.path.clone(),
+            UpdatedFile {
+                directory: node.directory,
+                path: entry.path.clone(),
+                action: "C".into(),
+                old_revision: node.revision,
+                new_revision: node.revision,
+                target: format!("{}@{}", node.url, node.revision),
+                // 遗留冲突两边是同一份 BASE，不参与本地基准对比。
+                old_checksum: None,
+                new_checksum: None,
+            },
+        );
+    }
+    Ok(true)
+}
+
 pub async fn update_with_result(
     path: &str,
     revision: Option<u64>,
 ) -> Result<UpdateResult, SvnError> {
+    update_with_result_inner(path, revision, None).await
+}
+
+/// 与 `update_with_result` 相同，但逐行回调更新输出，供通知日志实时展示。
+pub async fn update_with_result_with_log(
+    path: &str,
+    revision: Option<u64>,
+    on_line: super::task_log::LineSink,
+) -> Result<UpdateResult, SvnError> {
+    update_with_result_inner(path, revision, Some(on_line)).await
+}
+
+async fn update_with_result_inner(
+    path: &str,
+    revision: Option<u64>,
+    on_line: Option<super::task_log::LineSink>,
+) -> Result<UpdateResult, SvnError> {
     let before = snapshot(path).await?;
-    let output = super::operations::update(path, revision).await?;
-    // A metadata failure after a successful mutation must not report the update as failed.
-    let (files, warning) = match snapshot_changed(path, &output).await {
-        Ok(after) => (updated_files(&output, &before, &after), None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
+    let output = match on_line {
+        Some(sink) => super::operations::update_with_log(path, revision, sink).await?,
+        None => super::operations::update(path, revision).await?,
     };
+    // A metadata failure after a successful mutation must not report the update as failed.
+    let (mut files, mut warning) = match snapshot_changed(path, &output).await {
+        Ok(after) => (
+            updated_files(&output, &before, &after)
+                .into_iter()
+                .map(|file| (file.path.clone(), file))
+                .collect(),
+            None,
+        ),
+        Err(error) => (BTreeMap::new(), Some(error.to_string())),
+    };
+    let conflicts_found = match merge_conflicts(path, &mut files).await {
+        Ok(found) => found,
+        Err(error) => {
+            warning = Some(match warning {
+                Some(existing) => format!("{existing}; {error}"),
+                None => error.to_string(),
+            });
+            false
+        }
+    };
+    let has_conflicts = conflicts_found || files.values().any(|file| file.action == "C");
     Ok(UpdateResult {
         success: true,
         output,
         error: None,
-        files,
+        files: files.into_values().collect(),
         warning,
+        has_conflicts,
     })
 }
 
@@ -309,6 +425,77 @@ mod tests {
                 .unwrap()
                 .files
                 .is_empty());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_reports_text_and_leftover_conflicts_in_the_result_list() {
+        use std::{fs, process::Command};
+        let root = std::env::temp_dir().join(format!(
+            "gpuisvn-update-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let run = |program: &str, args: &[&str], cwd: &std::path::Path| {
+            let output = Command::new(program)
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run("svnadmin", &["create", "repo"], &root);
+        let url = url::Url::from_directory_path(root.join("repo"))
+            .unwrap()
+            .to_string();
+        run("svn", &["checkout", &url, "author"], &root);
+        let author = root.join("author");
+        fs::write(author.join("both.txt"), "base\n").unwrap();
+        fs::write(author.join("later.txt"), "base\n").unwrap();
+        run("svn", &["add", "both.txt", "later.txt"], &author);
+        run("svn", &["commit", "-m", "initial"], &author);
+        run("svn", &["checkout", &url, "laggard"], &root);
+        let laggard = root.join("laggard");
+        fs::write(laggard.join("both.txt"), "mine\n").unwrap();
+        fs::write(author.join("both.txt"), "theirs\n").unwrap();
+        run("svn", &["commit", "-m", "theirs"], &author);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let workspace = laggard.to_str().unwrap();
+            let result = update_with_result(workspace, None).await.unwrap();
+            assert!(result.has_conflicts);
+            let conflict = result
+                .files
+                .iter()
+                .find(|file| file.path == "both.txt")
+                .expect("conflicted file listed");
+            assert_eq!(conflict.action, "C");
+            // 第二轮：仓库再来一个新改动，both.txt 未被本次更新触及，
+            // 但遗留冲突仍须出现在结果清单里（新旧修订相同）。
+            fs::write(author.join("later.txt"), "theirs\n").unwrap();
+            run("svn", &["commit", "-m", "later"], &author);
+            let result = update_with_result(workspace, None).await.unwrap();
+            assert!(result.has_conflicts);
+            let leftover = result
+                .files
+                .iter()
+                .find(|file| file.path == "both.txt")
+                .expect("leftover conflict listed");
+            assert_eq!(leftover.action, "C");
+            assert_eq!(leftover.old_revision, leftover.new_revision);
+            assert!(leftover.new_revision > 0);
         });
         fs::remove_dir_all(root).unwrap();
     }

@@ -502,29 +502,72 @@ fn commit_row(
                     let path = check_path.clone();
                     entity.update(app, move |this, cx| this.toggle_commit_file(path, cx));
                 });
-            row =
-                row.child(div().w(px(22.)).flex_none())
-                    .child(checkbox)
-                    .child(badge(model::status_label(code.as_str(), lang), bg, fg))
-                    .child(
-                        Icon::new(crate::ui::file_type_icon(path, false))
-                            .xsmall()
-                            .text_color(p.muted),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .text_sm()
-                            .child(SharedString::from(name.clone())),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_commit_file(row_path.clone(), cx)
-                    }));
+            row = row
+                .child(div().w(px(22.)).flex_none())
+                .child(checkbox)
+                .child(badge(model::status_label(code.as_str(), lang), bg, fg))
+                .child(
+                    Icon::new(crate::ui::file_type_icon(path, false))
+                        .xsmall()
+                        .text_color(p.muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_sm()
+                        .child(SharedString::from(name.clone())),
+                );
+            // 本地文件大小：悬停显示精确字节数；已删除或读不到元数据的行不显示。
+            if let Some(bytes) = commit_file_size(this.current_path.as_deref(), path) {
+                let tooltip = if lang == Lang::ZhCn {
+                    format!("{bytes} 字节")
+                } else {
+                    format!("{bytes} bytes")
+                };
+                row = row.child(
+                    Button::new(format!("commit-file-size-{index}"))
+                        .ghost()
+                        .xsmall()
+                        .label(SharedString::from(format_size(bytes)))
+                        .tooltip(tooltip)
+                        .on_click(|_: &ClickEvent, _: &mut Window, app: &mut App| {
+                            app.stop_propagation();
+                        }),
+                );
+            }
+            row = row.on_click(
+                cx.listener(move |this, _, _, cx| this.toggle_commit_file(row_path.clone(), cx)),
+            );
         }
     }
     row.into_any_element()
+}
+
+/// 读取工作副本内该文件的本地大小；缺失（如已删除）或不可读时返回 `None`。
+fn commit_file_size(workspace: Option<&str>, path: &str) -> Option<u64> {
+    let workspace = workspace?;
+    let full = svn_core::resolve_workspace_child(std::path::Path::new(workspace), path).ok()?;
+    let metadata = std::fs::metadata(full).ok()?;
+    metadata.is_file().then_some(metadata.len())
+}
+
+/// 紧凑展示文件大小，一位小数；精确字节数由 tooltip 给出。
+fn format_size(bytes: u64) -> String {
+    const UNIT: f64 = 1024.;
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kib = bytes as f64 / UNIT;
+    if kib < 1024. {
+        return format!("{kib:.1} KB");
+    }
+    let mib = kib / UNIT;
+    if mib < 1024. {
+        return format!("{mib:.1} MB");
+    }
+    format!("{:.1} GB", mib / UNIT)
 }
 
 fn item_depth(item: &RowItem) -> usize {
@@ -536,7 +579,7 @@ fn item_depth(item: &RowItem) -> usize {
 #[cfg(test)]
 mod tests {
     // 不能 `use super::*`：gpui-kit test-support 的 `test` 宏会遮蔽内置 `#[test]`。
-    use super::{build_rows, CheckState, RowItem};
+    use super::{build_rows, format_size, CheckState, RowItem};
     use std::collections::HashSet;
 
     fn entry(path: &str, status_code: &str) -> svn_core::SvnStatus {
@@ -631,5 +674,15 @@ mod tests {
             paths,
             vec!["docs", "d.md", "src", "lib", "b.rs", "c.rs", "a.rs"]
         );
+    }
+
+    #[test]
+    fn file_sizes_format_compactly() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GB");
     }
 }

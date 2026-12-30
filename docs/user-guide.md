@@ -4,7 +4,7 @@ English | [简体中文](user-guide.zh-CN.md)
 
 This guide describes every page of the native GPUI client. For a shorter walkthrough, see the [quick start](../QUICKSTART.md).
 
-Applies to the current source. Updated: 2026-11-26.
+Applies to the current source. Updated: 2026-12-28.
 
 ## Contents
 
@@ -43,6 +43,10 @@ The sidebar keeps the workspaces you have opened. Selecting an entry switches to
 
 Select Add remote copy to open Checkout. Enter the repository URL and a local folder that does not exist or is empty, then select Check out. The new working copy opens automatically when checkout finishes.
 
+Checkout streams a log in the right pane: each line carries an elapsed time, action letter, and path, while the header shows the stage (Running / Completed / Failed / Cancelled) and elapsed time and the summary bar counts actions. The log keeps the latest 2000 entries, dropping older ones from the top while action counts and total line count keep accumulating, and shows "showing latest 2000 / total" once truncated. Scrolling up pauses auto-follow and reveals a Jump to latest button; entries stay visible after a cancel or failure.
+
+When checkout fails because the working copy is locked (SVN error `E155004`, common after an interrupted checkout), the page offers Clean up working copy and Retry checkout while keeping the URL and local folder you typed. Cleanup is never run automatically; select it explicitly.
+
 ## Interface overview
 
 - **Toolbar (also the window title bar):** page navigation (Workspace, Log, Properties, Update, Commit, Stash, Blame), Refresh, open in file manager, open in the configured editor, terminal, the Branch / Tag, Switch to branch, Merge and Cleanup group, the Migrate to Git entry, theme toggle, language toggle, and Settings. Opening a file uses the system text editor (Notepad on Windows, TextEdit on macOS) unless a developer editor is configured. The whole row is drawn by the app: drag an empty area to move the window, double-click to zoom it per system preference; the macOS traffic lights sit inside the left end of the toolbar, and Windows and Linux get app-drawn minimize, maximize and close buttons at the right end (on Linux this requires client-side decorations, otherwise the window manager keeps drawing its own title bar).
@@ -53,7 +57,7 @@ Select Add remote copy to open Checkout. Enter the repository URL and a local fo
 
 ## Workspaces
 
-Refreshing re-reads local status; it does not contact the repository. Update is the action that retrieves remote changes. Switching workspaces keeps each one's working-copy path in the sidebar.
+Refreshing re-reads local status; it does not contact the repository. Update is the action that retrieves remote changes. Switching workspaces keeps each one's working-copy path in the sidebar. Right-clicking a sidebar entry offers Copy path and Copy repository URL; the latter queries that working copy's own `svn info` asynchronously, regardless of which workspace is open, and reports when no URL is available.
 
 Operations that are already running disable their buttons and show progress in the header. Authentication prompts appear as an overlay and can be cancelled.
 
@@ -84,14 +88,19 @@ The Commit page lists files with a scheduled change, including property-only cha
 
 Only selected paths are committed. Unselected changes stay local.
 
+Each file row shows the local file size (B / KB / MB / GB, one decimal); hovering reveals the exact byte count. Entries scheduled for deletion and directory rows show no size.
+
 ## Update
 
 Open Update to compare the working copy with the repository.
 
 - **Check** runs a remote status query and lists incoming revisions, requesting up to 200 entries.
 - Selecting an incoming file previews that change first, including an image preview of the incoming revision.
-- **Update now** runs the update. The Update result lists the changed files, and the workspace refreshes.
-- If conflicts appear, resolve them before committing.
+- **Update now** runs the update. The Update result lists the changed files and every working-copy conflict (text, property or tree — visible even when the path matches an ignore rule), and the workspace refreshes.
+- Selecting a leftover conflict entry (equal old and new revisions) opens the workspace conflict editor; resolve conflicts before committing.
+- Update and checkout share the notification log: update shows a log strip below the toolbar with stage, elapsed time, action counts (A/D/U/C/G/E/R/B), and up to 2000 lines; scrolling up pauses auto-follow and offers Jump to latest, and entries stay after completion, failure, or cancellation with the stage and elapsed time frozen.
+- Update-result diffs first compare the two BASE copies locally from `.svn/pristine`, so uncommitted local edits never enter the comparison. Missing copies, property-only changes, binary or image content, and oversized files fall back to `svn diff`; added and deleted paths use that fallback and still render normally.
+- After an update the first diffable file is prefetched in the background, and recently viewed fixed-revision diffs (keyed by working copy, path, and revision pair, up to 16 entries) are reused without recomputation.
 
 A failed check leaves update availability unknown; retry before assuming the working copy is current.
 
@@ -100,6 +109,8 @@ A failed check leaves update availability unknown; retry before assuming the wor
 Selecting a workspace file loads its diff on the right. The header shows the compared revisions, for example `r120 → r121`, and offers Stash file and Open file. Conflicted files show the conflict editor instead.
 
 Text files get a line-by-line diff rendered in the diff view, which toggles between inline and split layouts, highlights code by file extension, and scrolls long lines horizontally. Image files (PNG, JPEG, GIF, WebP, BMP, ICO, SVG, AVIF) render the working-copy picture instead of a diff, and an image that cannot be decoded points to **Open with**. Directories and other binary content state that no text diff is available.
+
+The unified view parses and renders a diff as soon as it arrives; the split view still loads the complete diff in one request rather than fetching each side separately. Local BASE comparison for update-result entries never reads the working-copy file either.
 
 The Log and Update pages reuse the same preview, taking file content from the revision being viewed rather than from disk. A deleted path cannot be read at its own revision, so the preview falls back to the previous revision; when neither revision resolves, the file is reported as unsupported.
 
@@ -152,7 +163,7 @@ The Blame page accepts a workspace-relative path and lists the revision, author,
 
 ## Settings
 
-- **Appearance:** Light or Dark theme, and Simplified Chinese or English interface.
+- **Appearance:** Light or Dark theme, Simplified Chinese or English interface, and a Default diff view choice between inline and split. The choice is saved to the config and applied to the workspace, log, and update diffs at startup; toggling the view on a page does not overwrite it.
 - **Open with:** the system text editor (Notepad on Windows, TextEdit on macOS), VS Code, Cursor, Sublime Text, Zed, IntelliJ IDEA, or a custom command. The file path is appended to the command; an unavailable editor falls back to the system default and the settings page shows a warning.
 - **External compare:** **Built-in only**, Beyond Compare, or a custom executable path. KDiff3, Meld, WinMerge, and P4Merge are listed but stay disabled until they are verified. When a tool is selected and detected, the diff headers on the Workspace, Log, Update, and Conflict views show a **Compare** button. Working-copy diffs compare BASE against the live file; Log and Update revision diffs export each revision as raw bytes, so image and binary content survives the export, and files added or deleted in that revision export as empty placeholders. Text conflicts open a three-pane merge with BASE, local, and repository (Beyond Compare writes the merged result back to the working copy). Enter the executable under **Custom path** and select Save when a preset is not found; **Test** launches the tool with a sample pair.
 - **SVN settings:** detected version and path, custom executable, Detect, and Apply.
@@ -201,4 +212,5 @@ wait for or cancel a running commit, update or checkout first.
 - File history and revision diff viewers are not provided; the Log page lists revisions and changed paths.
 - Stashes cover whole files only; individual text hunks are not selectable.
 - File filter rules are stored but do not hide or exclude files.
+- macOS Finder and Windows Explorer integrations (context menus, badges, and similar shell extensions) are not provided; use the command line or another SVN client for those workflows.
 - The SVN→Git migration is one-way and writes a local repository only: it never pushes, needs no Git credentials, linearizes merge history, and does not convert `svn:externals`. See [Migrating an SVN repository to Git](migration-to-git.md).

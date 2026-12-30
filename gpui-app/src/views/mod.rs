@@ -15,6 +15,7 @@ pub mod revert_review;
 pub mod settings;
 pub mod setup;
 pub mod stash;
+pub mod task_log;
 pub mod update;
 pub mod workspace;
 

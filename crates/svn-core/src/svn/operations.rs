@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::executor::{execute_svn, execute_svn_long, execute_svn_stream, StreamPolicy, SvnError};
+use super::executor::{
+    execute_svn, execute_svn_follow, execute_svn_long, execute_svn_stream, execute_svn_unbounded,
+    StreamPolicy, SvnError,
+};
 use super::parser::{
     parse_blame_text, parse_info_xml, parse_list_xml, parse_log_xml, parse_status_xml,
 };
@@ -128,28 +131,66 @@ fn build_diff_args(
     Ok(args)
 }
 
-pub async fn checkout(url: &str, path: &str, revision: Option<u64>) -> Result<String, SvnError> {
+fn checkout_args(url: &str, path: &str, revision: Option<u64>) -> Vec<String> {
     let mut args: Vec<String> = vec!["checkout".to_string(), url.to_string(), path.to_string()];
-
     if let Some(rev) = revision {
         args.insert(1, "-r".to_string());
         args.insert(2, rev.to_string());
     }
-
-    let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    execute_svn(&args_refs, None).await
+    args
 }
 
-pub async fn update(path: &str, revision: Option<u64>) -> Result<String, SvnError> {
-    let mut args: Vec<String> = vec!["update".to_string()];
+pub async fn checkout(url: &str, path: &str, revision: Option<u64>) -> Result<String, SvnError> {
+    let args = checkout_args(url, path, revision);
+    let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    // 检出没有固定时限：大仓库或慢链路可能远超两分钟，只由用户中止。
+    execute_svn_unbounded(&args_refs, None).await
+}
 
+/// 与 `checkout` 相同，但逐行回调输出，供检出通知日志实时展示。
+pub async fn checkout_with_log(
+    url: &str,
+    path: &str,
+    revision: Option<u64>,
+    on_line: super::task_log::LineSink,
+) -> Result<String, SvnError> {
+    let args = checkout_args(url, path, revision);
+    let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    execute_svn_follow(&args_refs, None, on_line).await
+}
+
+/// 判断错误文本是否属于工作副本锁定（E155004 等），检出失败时可引导先清理再重试。
+pub fn is_working_copy_locked_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    message.contains("E155004")
+        || (lower.contains("working copy") && lower.contains("locked"))
+        || lower.contains("svn cleanup")
+}
+
+fn update_args(revision: Option<u64>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["update".to_string()];
     if let Some(rev) = revision {
         args.push("-r".to_string());
         args.push(rev.to_string());
     }
+    args
+}
 
+pub async fn update(path: &str, revision: Option<u64>) -> Result<String, SvnError> {
+    let args = update_args(revision);
     let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     execute_svn(&args_refs, Some(path)).await
+}
+
+/// 与 `update` 相同，但逐行回调输出且不设固定时限，供更新通知日志实时展示。
+pub async fn update_with_log(
+    path: &str,
+    revision: Option<u64>,
+    on_line: super::task_log::LineSink,
+) -> Result<String, SvnError> {
+    let args = update_args(revision);
+    let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    execute_svn_follow(&args_refs, Some(path), on_line).await
 }
 
 pub(super) fn resolve_workspace_file_path(
@@ -760,7 +801,9 @@ fn populate_status_directories(workspace: &str, entries: &mut [SvnStatus]) {
 }
 
 pub async fn status(path: &str) -> Result<Vec<SvnStatus>, SvnError> {
-    let output = execute_svn(&["status", "--xml"], Some(path)).await?;
+    // `--no-ignore` 让命中忽略规则的冲突文件（尤其树冲突）仍出现在 XML 里，
+    // 纯 ignored 条目在下方过滤中剔除。
+    let output = execute_svn(&["status", "--xml", "--no-ignore"], Some(path)).await?;
     let mut entries = parse_status_xml(&output)?;
     // Default status collapses deleted directories. Expand only affected
     // targets, avoiding a second verbose traversal of the whole workspace.
@@ -781,7 +824,7 @@ pub async fn status(path: &str) -> Result<Vec<SvnStatus>, SvnError> {
     }
     let mut changed = std::collections::BTreeMap::new();
     for entry in entries {
-        if !matches!(entry.status_code.as_str(), "normal" | "none")
+        if !matches!(entry.status_code.as_str(), "normal" | "none" | "ignored")
             || matches!(entry.prop_status.as_str(), "modified" | "conflicted")
         {
             changed.insert(entry.path.clone(), entry);
@@ -802,7 +845,7 @@ pub(super) async fn status_for_paths(
     // Batch the identified paths; oversized platform argv limits fall back
     // to a complete scan in the caller.
     for group in paths.chunks(64) {
-        let mut args: Vec<String> = ["status", "--xml", "--depth", "empty", "--"]
+        let mut args: Vec<String> = ["status", "--xml", "--depth", "empty", "--no-ignore", "--"]
             .iter()
             .map(|arg| arg.to_string())
             .collect();
@@ -1765,14 +1808,28 @@ pub async fn switch_cmd(path: &str, url: &str) -> Result<String, SvnError> {
 mod tests {
     use super::{
         append_targets, append_unique_log_matches, build_deleted_file_diff, build_diff_args,
-        build_log_args, build_unversioned_file_diff, commit, join_under, log_entry_matches,
-        log_entry_matches_dates, normalize_svn_path, normalize_svn_target,
-        patch_output_has_conflicts, path_under_prefix, BINARY_TYPE_MARKER,
+        build_log_args, build_unversioned_file_diff, commit, is_working_copy_locked_error,
+        join_under, log_entry_matches, log_entry_matches_dates, normalize_svn_path,
+        normalize_svn_target, patch_output_has_conflicts, path_under_prefix, BINARY_TYPE_MARKER,
     };
     use crate::svn::executor::SvnError;
     use crate::{SvnLogEntry, SvnLogPath};
     use std::collections::HashSet;
     use std::path::Path;
+
+    #[test]
+    fn working_copy_lock_errors_are_recognized() {
+        assert!(is_working_copy_locked_error(
+            "svn: E155004: Working copy '/tmp/wc' locked.\nsvn: E155004: Run 'svn cleanup' to remove locks"
+        ));
+        assert!(is_working_copy_locked_error(
+            "svn: E155004: Working copy '/tmp/wc' locked."
+        ));
+        assert!(!is_working_copy_locked_error(
+            "svn: E160013: File not found: revision 1, path '/trunk'"
+        ));
+        assert!(!is_working_copy_locked_error("authentication failed"));
+    }
 
     #[test]
     fn peg_revisions_are_not_escaped_as_literal_at_signs() {
@@ -2953,5 +3010,104 @@ mod tests {
         assert!(!reached_limit);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].revision, 8);
+    }
+
+    // 真实 svn 进程验证：checkout_with_log / update_with_log 逐行回调可解析为动作。
+    #[test]
+    fn streaming_checkout_and_update_report_action_lines() {
+        use super::{checkout_with_log, update_with_log};
+        use crate::svn::{parse_action_line, ActionCounts, LineSink, LogAction};
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+        if Command::new("svnadmin").arg("--version").output().is_err() {
+            eprintln!("Skipping local repository test: svnadmin is unavailable");
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "gpuisvn-task-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let repository = directory.join("repository");
+        let url = format!(
+            "file:///{}",
+            repository
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let output = Command::new("svnadmin")
+            .args(["create", repository.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        // 先检出空仓库并提交基线，供后续带日志的检出 / 更新使用。
+        let seed = directory.join("seed");
+        let run = |args: &[&str], cwd: &Path| {
+            let output = Command::new("svn")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["checkout", &url, seed.to_str().unwrap()], &directory);
+        std::fs::write(seed.join("base.txt"), "base\n").unwrap();
+        run(&["add", "base.txt"], &seed);
+        run(&["commit", "-m", "base"], &seed);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let checkout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&checkout_lines);
+        let sink: LineSink = Arc::new(move |line| sink_lines.lock().unwrap().push(line));
+        let wc = directory.join("wc-log");
+        runtime
+            .block_on(checkout_with_log(&url, wc.to_str().unwrap(), None, sink))
+            .unwrap();
+        let lines = checkout_lines.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|line| line.contains("base.txt")
+                && matches!(parse_action_line(line), Some((LogAction::Added, _)))),
+            "检出输出应含 A 动作行：{lines:?}"
+        );
+        let mut counts = ActionCounts::default();
+        for line in &lines {
+            if let Some((action, _)) = parse_action_line(line) {
+                counts.record(action);
+            }
+        }
+        assert_eq!(counts.added, 1);
+
+        // 另一副本提交修改，再对 wc-log 更新，验证 U 动作行到达回调。
+        std::fs::write(seed.join("base.txt"), "changed\n").unwrap();
+        run(&["commit", "-m", "change"], &seed);
+        let update_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&update_lines);
+        let sink: LineSink = Arc::new(move |line| sink_lines.lock().unwrap().push(line));
+        runtime
+            .block_on(update_with_log(wc.to_str().unwrap(), None, sink))
+            .unwrap();
+        let lines = update_lines.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|line| line.contains("base.txt")
+                && matches!(parse_action_line(line), Some((LogAction::Updated, _)))),
+            "更新输出应含 U 动作行：{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with("Updated to revision")));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

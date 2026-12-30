@@ -91,19 +91,32 @@ pub fn render(
                 .child(incoming_column(this, cx, p)),
         );
 
-    v_flex()
-        .size_full()
-        .child(toolbar)
-        .child(
-            div().flex_1().min_h(px(0.)).child(
-                h_resizable("update-split").child(left).child(
-                    resizable_panel()
-                        .size_range(px(360.)..Pixels::MAX)
-                        .child(right_column(this, window, cx, p)),
-                ),
+    // 运行过更新后显示通知日志条；取消或失败后条目仍保留。
+    let show_log = this
+        .task_log
+        .as_ref()
+        .is_some_and(|log| log.kind == crate::app::TaskKind::Update);
+    let mut root = v_flex().size_full().child(toolbar);
+    if show_log {
+        root = root.child(
+            div()
+                .h(px(168.))
+                .flex_none()
+                .border_b_1()
+                .border_color(p.outline_variant)
+                .child(super::task_log::render(this, cx, p)),
+        );
+    }
+    root.child(
+        div().flex_1().min_h(px(0.)).child(
+            h_resizable("update-split").child(left).child(
+                resizable_panel()
+                    .size_range(px(360.)..Pixels::MAX)
+                    .child(right_column(this, window, cx, p)),
             ),
-        )
-        .into_any_element()
+        ),
+    )
+    .into_any_element()
 }
 
 /// 左栏：待更新版本列表，点选后右栏上方列出该版本的变更路径。
@@ -532,18 +545,34 @@ fn result_body(this: &mut AppView, p: &Palette, cx: &mut Context<AppView>) -> An
                         p.status_error_fg
                     },
                 ))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(lang.pick("更新完成", "Update complete")),
-                )
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(
+                    if result.has_conflicts {
+                        lang.pick("更新完成，存在冲突", "Update complete, with conflicts")
+                    } else {
+                        lang.pick("更新完成", "Update complete")
+                    },
+                ))
                 .child(div().flex_1()),
         )
         .child(super::section_title(
             lang.pick("点击文件查看差异", "Pick a file to compare"),
             p,
         ));
+
+    if result.has_conflicts {
+        body = body.child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .text_xs()
+                .text_color(p.warning)
+                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                .child(SharedString::from(lang.pick(
+                    "工作副本仍有文本/属性/树冲突，点击 C 条目可在工作区解决。",
+                    "The working copy still has text/property/tree conflicts. Pick a C entry to resolve it in the workspace.",
+                ))),
+        );
+    }
 
     if result.files.is_empty() {
         body = body.child(
@@ -566,6 +595,9 @@ fn result_body(this: &mut AppView, p: &Palette, cx: &mut Context<AppView>) -> An
             let path = file.path.clone();
             let action = file.action.clone();
             let revisions = format!("r{} → r{}", file.old_revision, file.new_revision);
+            // 遗留冲突条目新旧修订相同，diff 无意义，改开冲突编辑器。
+            let leftover_conflict = action == "C" && file.old_revision == file.new_revision;
+            let row_path = file.path.clone();
             list = list.child(change_row(
                 label,
                 ChangeRow {
@@ -576,7 +608,13 @@ fn result_body(this: &mut AppView, p: &Palette, cx: &mut Context<AppView>) -> An
                 active,
                 p,
                 cx,
-                move |this, cx| this.open_update_diff(request.clone(), cx),
+                move |this, cx| {
+                    if leftover_conflict {
+                        this.open_update_conflict(row_path.clone(), cx);
+                    } else {
+                        this.open_update_diff(request.clone(), cx);
+                    }
+                },
             ));
         }
         body = body.child(list);

@@ -24,6 +24,7 @@ pub fn render(
         "icons/gpuisvn.png"
     };
     let theme = this.cfg.theme.to_ascii_lowercase();
+    let default_view = this.cfg.default_diff_view.to_ascii_lowercase();
     let runtime = this.runtime.as_ref().map(|info| {
         (
             info.version.clone(),
@@ -105,6 +106,35 @@ pub fn render(
                             .selected(lang == crate::i18n::Lang::EnUs)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_language("en-US", window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+                p,
+            ))
+            .child(setting_row(
+                lang.pick("默认对比视图", "Default diff view"),
+                lang.pick(
+                    "打开差异时默认使用的展示方式；各页仍可临时切换。",
+                    "Default layout when a diff opens; each page can still switch temporarily.",
+                ),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("diff-view-unified")
+                            .small()
+                            .label(lang.pick("行内", "Unified"))
+                            .selected(default_view == "unified")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_default_diff_view("unified", cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("diff-view-split")
+                            .small()
+                            .label(lang.pick("并排", "Split"))
+                            .selected(default_view == "split")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_default_diff_view("split", cx);
                             })),
                     )
                     .into_any_element(),

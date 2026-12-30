@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FilePreviewResult {
     /// 文本差异（含行索引）；非文本预览时为空占位。
     pub result: DiffDisplay,
@@ -214,6 +214,72 @@ pub async fn file_preview(
     Ok(preview)
 }
 
+/// 更新结果文件的差异预览：优先用工作副本里更新前后的两份 BASE 基准文件
+/// 在本地比对（不会混入未提交的本地修改）；基准缺失、二进制/图片或体量
+/// 过大时回退到仓库端的 [`file_preview`]。
+pub async fn updated_file_preview(
+    workspace: &str,
+    path: &str,
+    target: &str,
+    old_checksum: Option<&str>,
+    new_checksum: Option<&str>,
+    old_rev: u64,
+    new_rev: u64,
+) -> Result<FilePreviewResult, SvnError> {
+    if let Some(preview) = local_base_preview(
+        workspace,
+        path,
+        old_checksum,
+        new_checksum,
+        old_rev,
+        new_rev,
+    ) {
+        return Ok(preview);
+    }
+    file_preview(workspace, target, Some(old_rev), Some(new_rev)).await
+}
+
+/// 读两份 pristine 并在本地生成统一差异；任一前提不满足返回 `None`。
+fn local_base_preview(
+    workspace: &str,
+    path: &str,
+    old_checksum: Option<&str>,
+    new_checksum: Option<&str>,
+    old_rev: u64,
+    new_rev: u64,
+) -> Option<FilePreviewResult> {
+    let (old_checksum, new_checksum) = (old_checksum?, new_checksum?);
+    // 纯属性变更两侧内容相同，需要仓库 diff 才能看到属性段，直接回退。
+    if old_checksum == new_checksum {
+        return None;
+    }
+    if path.contains("://") || image_mime(path).is_some() || binary_extension(path) {
+        return None;
+    }
+    let old_bytes = super::local_diff::read_pristine(workspace, old_checksum)?;
+    let new_bytes = super::local_diff::read_pristine(workspace, new_checksum)?;
+    if !is_text(&old_bytes) || !is_text(&new_bytes) {
+        return None;
+    }
+    let old_text = crate::text_encoding::decode_output(&old_bytes);
+    let new_text = crate::text_encoding::decode_output(&new_bytes);
+    let diff = super::local_diff::unified_diff(path, old_rev, new_rev, &old_text, &new_text)?;
+    let line_offsets = crate::diff_document::line_offsets(&diff);
+    Some(FilePreviewResult {
+        result: DiffDisplay {
+            path: path.to_string(),
+            diff,
+            line_offsets,
+            old_revision: old_rev,
+            new_revision: new_rev,
+            truncated: false,
+        },
+        preview_kind: "text",
+        image_data: None,
+        can_open: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +307,103 @@ mod tests {
         assert!(binary_extension("Report.DOCX"));
         assert_eq!(image_mime("photo.JPG"), Some("image/jpeg"));
         assert_eq!(image_mime("code.ts"), None);
+    }
+
+    #[test]
+    fn updated_preview_uses_base_pristines_and_ignores_local_edits() {
+        use std::process::Command;
+        if Command::new("svn").arg("--version").output().is_err()
+            || Command::new("svnadmin").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "gpuisvn-local-base-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let run = |program: &str, args: &[&str], cwd: &std::path::Path| {
+            let output = Command::new(program)
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run("svnadmin", &["create", "repo"], &root);
+        let url = url::Url::from_directory_path(root.join("repo"))
+            .unwrap()
+            .to_string();
+        run("svn", &["checkout", &url, "author"], &root);
+        let author = root.join("author");
+        fs::write(author.join("doc.txt"), "base\n").unwrap();
+        run("svn", &["add", "doc.txt"], &author);
+        run("svn", &["commit", "-m", "base"], &author);
+        run("svn", &["checkout", &url, "reader"], &root);
+        fs::write(author.join("doc.txt"), "remote\n").unwrap();
+        run("svn", &["commit", "-m", "remote"], &author);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let reader = root.join("reader");
+            let workspace = reader.to_str().unwrap();
+            let update = super::super::update_result::update_with_result(workspace, None)
+                .await
+                .unwrap();
+            let file = update
+                .files
+                .iter()
+                .find(|file| file.path == "doc.txt")
+                .expect("modified file listed");
+            assert!(file.old_checksum.is_some(), "old checksum captured");
+            assert!(file.new_checksum.is_some(), "new checksum captured");
+            // 本地未提交的修改不能混进更新对比。
+            fs::write(reader.join("doc.txt"), "local uncommitted\n").unwrap();
+            let local = updated_file_preview(
+                workspace,
+                &file.path,
+                &file.target,
+                file.old_checksum.as_deref(),
+                file.new_checksum.as_deref(),
+                file.old_revision,
+                file.new_revision,
+            )
+            .await
+            .unwrap();
+            assert_eq!(local.preview_kind, "text");
+            assert!(local.result.diff.contains("-base"), "{}", local.result.diff);
+            assert!(
+                local.result.diff.contains("+remote"),
+                "{}",
+                local.result.diff
+            );
+            assert!(!local.result.diff.contains("local uncommitted"));
+            // 缺校验和时回退到仓库 diff，同样不读取工作副本文件。
+            let fallback = updated_file_preview(
+                workspace,
+                &file.path,
+                &file.target,
+                None,
+                None,
+                file.old_revision,
+                file.new_revision,
+            )
+            .await
+            .unwrap();
+            assert!(fallback.result.diff.contains("+remote"));
+            assert!(!fallback.result.diff.contains("local uncommitted"));
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

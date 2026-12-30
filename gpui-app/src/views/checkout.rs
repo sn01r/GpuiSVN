@@ -91,6 +91,7 @@ pub fn render(
             .icon(IconName::ArrowDown)
             .label(match this.task.as_ref().map(|task| task.kind) {
                 Some(crate::app::TaskKind::Checkout) => lang.pick("检出中…", "Checking out…"),
+                Some(crate::app::TaskKind::Cleanup) => lang.pick("清理中…", "Cleaning up…"),
                 _ => lang.pick("开始检出", "Check out"),
             })
             .disabled(running)
@@ -142,15 +143,90 @@ pub fn render(
         );
     }
 
-    let hint = ui::empty_panel(
-        IconName::FolderClosed,
-        lang.pick("检出后自动打开", "Opens automatically"),
-        lang.pick(
-            "检出完成后，GpuiSVN 会切换到新的工作副本。",
-            "GpuiSVN switches to the new working copy when checkout finishes.",
-        ),
-        p,
-    );
+    // 工作副本被锁时给出清理与重试两个动作；清理失败原因先于重试展示。
+    if this.checkout_locked {
+        let mut locked = v_flex()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.outline_variant)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(lang.pick(
+                        "目标目录被工作副本锁占用",
+                        "The target folder is locked by a working copy",
+                    )),
+            )
+            .child(div().text_xs().text_color(p.muted).child(lang.pick(
+                "先清理锁定，再按当前填写的参数重新检出。",
+                "Clean the lock, then retry checkout with the parameters above.",
+            )))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("checkout-cleanup")
+                            .outline()
+                            .small()
+                            .label(lang.pick("清理工作副本", "Cleanup"))
+                            .disabled(running)
+                            .on_click(cx.listener(|this, _, _, cx| this.cleanup_checkout(cx))),
+                    )
+                    .child(
+                        Button::new("checkout-retry")
+                            .primary()
+                            .small()
+                            .label(lang.pick("重试检出", "Retry checkout"))
+                            .disabled(running)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.run_checkout(window, cx)),
+                            ),
+                    ),
+            );
+        if let Some(error) = this.checkout_cleanup_error.clone() {
+            locked = locked.child(
+                div()
+                    .text_xs()
+                    .font_family("Menlo")
+                    .text_color(p.error)
+                    .child(SharedString::from(format!(
+                        "{}: {}",
+                        lang.pick("清理失败", "Cleanup failed"),
+                        error
+                    ))),
+            );
+        }
+        form = form.child(locked);
+    }
+
+    // 有过检出任务时右栏显示通知日志（取消或失败后仍保留条目），否则显示提示。
+    let show_log = this
+        .task_log
+        .as_ref()
+        .is_some_and(|log| log.kind == crate::app::TaskKind::Checkout);
+    let hint: AnyElement = if show_log {
+        div()
+            .size_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.outline_variant)
+            .overflow_hidden()
+            .child(super::task_log::render(this, cx, p))
+            .into_any_element()
+    } else {
+        ui::empty_panel(
+            IconName::FolderClosed,
+            lang.pick("检出后自动打开", "Opens automatically"),
+            lang.pick(
+                "检出完成后，GpuiSVN 会切换到新的工作副本。",
+                "GpuiSVN switches to the new working copy when checkout finishes.",
+            ),
+            p,
+        )
+    };
 
     h_flex()
         .size_full()
@@ -158,7 +234,7 @@ pub fn render(
         .p_4()
         .items_start()
         .child(form)
-        .child(div().flex_1().h(px(360.)).child(hint))
+        .child(div().flex_1().h(px(420.)).child(hint))
         .into_any_element()
 }
 
